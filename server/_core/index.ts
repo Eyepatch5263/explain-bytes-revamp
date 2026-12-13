@@ -9,7 +9,8 @@ import { createContext } from "./context";
 import { authenticateAuth0IdToken, AuthenticationError } from "../collaborative/auth";
 import { createCollaborationServer } from "../collaborative/hocuspocus";
 import { createCollaborativeHttpRouter } from "../collaborative/http";
-import { serveStatic, setupVite } from "./vite";
+import { setupVite } from "./vite";
+import { serveStatic } from "./static";
 
 function isPortAvailable(port: number): Promise<boolean> {
   return new Promise(resolve => {
@@ -157,11 +158,12 @@ async function startServer() {
 
   // development mode uses Vite, production mode uses static files
   if (process.env.NODE_ENV === "development") {
-    await setupVite(app, server);
-  } else {
-    serveStatic(app);
-  }
-
+  const devVitePath = "./vite";
+  const { setupVite } = await import(devVitePath);
+  await setupVite(app, server);
+} else {
+  serveStatic(app);
+}
   const preferredPort = parseInt(process.env.PORT || "3000");
   const port = await findAvailablePort(preferredPort);
 
