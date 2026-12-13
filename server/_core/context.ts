@@ -5,7 +5,6 @@ export type TrpcContext = {
   req: CreateExpressContextOptions["req"];
   res: CreateExpressContextOptions["res"];
   user: User | null;
-  session: any | null;
 };
 
 export async function createContext(
@@ -15,6 +14,5 @@ export async function createContext(
     req: opts.req,
     res: opts.res,
     user: null,
-    session: null,
   };
 }

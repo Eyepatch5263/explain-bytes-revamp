@@ -22,8 +22,17 @@ export function MermaidDiagram({ chart }: MermaidDiagramProps) {
         mermaid.initialize({
           startOnLoad: false,
           securityLevel: "loose",
-          theme: document.documentElement.classList.contains("dark") ? "dark" : "base",
+          theme: document.documentElement.classList.contains("dark")
+            ? "dark"
+            : "base",
+
           themeVariables: {
+            fontFamily: '"Source Sans 3", sans-serif',
+
+            // Typography
+            fontSize: "14px",
+
+            // Colors
             primaryColor: "#e66b5b",
             primaryTextColor: "#13221e",
             primaryBorderColor: "#13221e",
@@ -31,10 +40,16 @@ export function MermaidDiagram({ chart }: MermaidDiagramProps) {
             secondaryColor: "#f3f0e8",
             tertiaryColor: "#dce3d8",
             background: "transparent",
-            mainBkg: document.documentElement.classList.contains("dark") ? "#13221e" : "#f3f0e8",
+            mainBkg: document.documentElement.classList.contains("dark")
+              ? "#13221e"
+              : "#f3f0e8",
             nodeBorder: "#6d7a74",
           },
-          flowchart: { curve: "basis", htmlLabels: true },
+
+          flowchart: {
+            curve: "basis",
+            htmlLabels: true,
+          },
         });
         const result = await mermaid.render(id, normaliseChart(chart));
         if (active) setSvg(result.svg);

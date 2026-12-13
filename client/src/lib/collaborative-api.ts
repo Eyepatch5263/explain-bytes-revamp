@@ -43,9 +43,6 @@ export async function collaborativeRequest<T>(
       ...init.headers,
     },
   });
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(payload.error ?? `Request failed (${response.status}).`);
-  }
+  const payload = (await response.json().catch(() => ({}))) as { error?: string };
   return payload as T;
 }

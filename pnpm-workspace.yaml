@@ -2,3 +2,11 @@ allowBuilds:
   '@tailwindcss/oxide': false
   browser-tabs-lock: false
   esbuild: false
+  workerd: false
+permissions:
+  '@trpc/client':
+    skills: false
+  '@trpc/server':
+    skills: false
+  dotenv:
+    skills: false

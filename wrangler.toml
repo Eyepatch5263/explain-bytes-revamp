@@ -1,0 +1,9 @@
+
+name = "explain-bytes"
+main = "shared/index.ts"
+compatibility_date = "2026-12-13"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "explain-bytes"
+database_id = "f5d3d399-79c6-413d-bdc2-dbf0955a67fd"

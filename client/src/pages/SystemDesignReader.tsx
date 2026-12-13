@@ -65,7 +65,6 @@ const AuthActions = () => {
 };
 
 export default function SystemDesignReader({ slug = "introduction", view }: SystemDesignReaderProps) {
-  const { user, logout } = useAuth();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const articleRef = useRef<HTMLElement | null>(null);
   const doc = getSystemDesignDoc(slug) ?? systemDesignDocs[0];
@@ -80,7 +79,7 @@ export default function SystemDesignReader({ slug = "introduction", view }: Syst
 
   const chapterRail = (
     <nav className="flashdocs-reader-rail" aria-label="System Design chapter navigation">
-      <div className="flashdocs-rail-title"><span>SYSD / {String(chapterIndex + 1).padStart(2, "0")}</span><a href="/docs">All topics <ArrowRight size={13} /></a></div>
+      <div className="flashdocs-rail-title"><span>SYSD / {String(chapterIndex + 1).padStart(2, "0")}</span><a href="/docs"> <ArrowRight size={13} /></a></div>
       {categories.map(([category, docs]) => (
         <section key={category} className="flashdocs-rail-group">
           <h2>{category}</h2>

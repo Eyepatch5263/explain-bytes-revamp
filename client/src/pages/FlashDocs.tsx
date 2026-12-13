@@ -52,11 +52,7 @@ export default function FlashDocs() {
         <div className="flashdocs-catalogue-intro">
           <p className="flashdocs-kicker">CHAPTER INDEX / SYSTEM DESIGN</p>
           <h2 id="catalogue-heading">Follow the system<br />from first principles.</h2>
-          <div className="flashdocs-catalogue-notes">
-            <span><BookOpen size={15} /> Full prose</span>
-            <span><Network size={15} /> Diagram-led</span>
-            <span><Code2 size={15} /> Code included</span>
-          </div>
+          
         </div>
         <div className="flashdocs-category-grid">
           {categories.map(([category, docs], categoryIndex) => (

@@ -31,7 +31,6 @@ import {
   ListOrdered,
   LoaderCircle,
   Minus,
-  Plus,
   Quote,
   Rows,
   Save,
@@ -142,7 +141,7 @@ function TipTapSurface({
           label.className = "collab-rich-caret-label";
           label.style.backgroundColor = String(user.color ?? "#e66b5b");
           label.textContent = String(user.name ?? "Collaborator");
-          caret.append(label);
+          caret.appendChild(label);
           return caret;
         },
         selectionRender: (user) => ({ style: `background-color: ${String(user.color ?? "#e66b5b")}2c` }),
@@ -422,6 +421,47 @@ function MonacoSurface({
     );
   }, [provider, ydoc]);
   useEffect(() => () => binding.current?.destroy(), []);
+    useEffect(() => {
+    const awareness = provider.awareness;
+    if (!awareness) return;
+
+    const styleEl = document.createElement("style");
+    styleEl.setAttribute("data-y-monaco-cursors", "true");
+    document.head.appendChild(styleEl);
+
+    const updateCursorStyles = () => {
+      const rules: string[] = [];
+      awareness.getStates().forEach((state, clientID) => {
+        if (clientID === ydoc.clientID) return;
+        const person = state.user as { name?: string; color?: string } | undefined;
+        if (!person) return;
+        const color = person.color ?? "#e66b5b";
+        const safeName = (person.name ?? "Collaborator").replace(/["\\]/g, "\\$&");
+
+        rules.push(`
+          .yRemoteSelection-${clientID} {
+            background-color: ${color}33;
+          }
+          .yRemoteSelectionHead-${clientID} {
+            border-left-color: ${color};
+          }
+          .yRemoteSelectionHead-${clientID}::after {
+            content: "${safeName}";
+            background-color: ${color};
+          }
+        `);
+      });
+      styleEl.textContent = rules.join("\n");
+    };
+
+    awareness.on("change", updateCursorStyles);
+    updateCursorStyles();
+
+    return () => {
+      awareness.off("change", updateCursorStyles);
+      styleEl.remove();
+    };
+  }, [provider, ydoc]);
 
   return <Editor
     height="100%"

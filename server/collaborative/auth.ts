@@ -2,9 +2,9 @@ import type { NextFunction, Request, Response } from "express";
 import { createRemoteJWKSet, jwtVerify, type JWTPayload } from "jose";
 import { getUserByAuthSubject, getUserByEmail, upsertAuth0User } from "../db";
 import type { User } from "../../drizzle/schema";
-import { AUTH0_CLIENT_ID, AUTH0_DOMAIN, AUTH0_ISSUER } from "../../shared/auth0";
 
-const jwks = createRemoteJWKSet(new URL(`https://${AUTH0_DOMAIN}/.well-known/jwks.json`));
+const jwks = createRemoteJWKSet(new URL(`https://${process.env.AUTH0_DOMAIN}/.well-known/jwks.json`));
+const AUTH0_ISSUER = `https://${process.env.AUTH0_DOMAIN}/`;
 
 type Auth0Claims = JWTPayload & {
   email?: string;
@@ -26,8 +26,8 @@ export async function authenticateAuth0IdToken(token: string): Promise<User> {
   let claims: Auth0Claims;
   try {
     const verified = await jwtVerify(token, jwks, {
-      issuer: [AUTH0_ISSUER, `https://${AUTH0_DOMAIN}`],
-      audience: AUTH0_CLIENT_ID,
+      issuer: [AUTH0_ISSUER, `https://${process.env.AUTH0_DOMAIN}`],
+      audience: process.env.AUTH0_CLIENT_ID,
       clockTolerance: 120,
     });
     claims = verified.payload as Auth0Claims;

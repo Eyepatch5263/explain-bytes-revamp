@@ -165,9 +165,9 @@ export default function EngineeringTerms() {
   const total = isSearching ? (search.data?.total ?? starterResults.length) : starterResults.length;
   const isSettling = isSearching && debouncedQuery !== normalizedQuery;
 
-  const isElasticsearchActive = search.data?.engine === "elasticsearch";
+  const isTypesenseActive = search.data?.engine === "typesense";
   const isCacheHit = search.data?.cache === "hit";
-  const searchUnavailable = Boolean(search.error) || (!isElasticsearchActive && isSearching);
+  const searchUnavailable = Boolean(search.error) || (!isTypesenseActive && isSearching);
 
   const searchCacheLabel = isCacheHit
     ? "Redis cache hit"
@@ -393,12 +393,12 @@ export default function EngineeringTerms() {
                 {isSearching ? (
                   <>
                     <span
-                      className={`terms-engine-dot${isElasticsearchActive ? " is-online" : " is-warning"
+                      className={`terms-engine-dot${isTypesenseActive? " is-online" : " is-warning"
                         }`}
                     />
                     <span>
-                      {isElasticsearchActive
-                        ? "Elasticsearch 8"
+                      {isTypesenseActive
+                        ? "Typesense"
                         : search.error
                           ? "Starter index"
                           : "Starter index"}

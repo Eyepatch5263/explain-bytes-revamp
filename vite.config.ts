@@ -11,7 +11,6 @@ import remarkFrontmatter from "remark-frontmatter";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { defineConfig, type Plugin, type ViteDevServer } from "vite";
-import { vitePluginManusRuntime } from "vite-plugin-manus-runtime";
 
 // =============================================================================
 // Manus Debug Collector - Vite Plugin
@@ -81,83 +80,57 @@ function writeToLogFile(source: LogSource, entries: unknown[]) {
  * - Files: browserConsole.log, networkRequests.log, sessionReplay.log
  * - Auto-trimmed when exceeding 1MB (keeps newest entries)
  */
-function vitePluginManusDebugCollector(): Plugin {
-  return {
-    name: "manus-debug-collector",
 
-    transformIndexHtml(html) {
-      if (process.env.NODE_ENV === "production") {
-        return html;
-      }
-      return {
-        html,
-        tags: [
-          {
-            tag: "script",
-            attrs: {
-              src: "/__manus__/debug-collector.js",
-              defer: true,
-            },
-            injectTo: "head",
-          },
-        ],
-      };
-    },
+function vitePluginMdxRawSources(): Plugin {
+  const publicId = "virtual:mdx-raw-sources";
+  const resolvedId = `\0${publicId}`;
+  const contentRoot = path.resolve(PROJECT_ROOT, "client", "src", "content", "system-design");
 
-    configureServer(server: ViteDevServer) {
-      // POST /__manus__/logs: Browser sends logs (written directly to files)
-      server.middlewares.use("/__manus__/logs", (req, res, next) => {
-        if (req.method !== "POST") {
-          return next();
-        }
-
-        const handlePayload = (payload: any) => {
-          // Write logs directly to files
-          if (payload.consoleLogs?.length > 0) {
-            writeToLogFile("browserConsole", payload.consoleLogs);
-          }
-          if (payload.networkRequests?.length > 0) {
-            writeToLogFile("networkRequests", payload.networkRequests);
-          }
-          if (payload.sessionEvents?.length > 0) {
-            writeToLogFile("sessionReplay", payload.sessionEvents);
-          }
-
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ success: true }));
-        };
-
-        const reqBody = (req as { body?: unknown }).body;
-        if (reqBody && typeof reqBody === "object") {
-          try {
-            handlePayload(reqBody);
-          } catch (e) {
-            res.writeHead(400, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ success: false, error: String(e) }));
-          }
-          return;
-        }
-
-        let body = "";
-        req.on("data", (chunk) => {
-          body += chunk.toString();
-        });
-
-        req.on("end", () => {
-          try {
-            const payload = JSON.parse(body);
-            handlePayload(payload);
-          } catch (e) {
-            res.writeHead(400, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ success: false, error: String(e) }));
-          }
-        });
+  const listMdxFiles = (directory: string): string[] => {
+    if (!fs.existsSync(directory)) return [];
+    return fs.readdirSync(directory, { withFileTypes: true })
+      .sort((left, right) => left.name.localeCompare(right.name))
+      .flatMap((entry) => {
+        const absolutePath = path.join(directory, entry.name);
+        if (entry.isDirectory()) return listMdxFiles(absolutePath);
+        return entry.isFile() && entry.name.endsWith(".mdx") ? [absolutePath] : [];
       });
+  };
+
+  const createCatalog = (files: string[]) => Object.fromEntries(files.map((filePath) => {
+    const source = fs.readFileSync(filePath, "utf8");
+    const frontmatter = source.match(/^---\s*\r?\n[\s\S]*?\r?\n---\s*(?:\r?\n|$)/)?.[0] ?? "";
+    const headings = source.split(/\r?\n/).filter((line) => /^#{2,3}\s+/.test(line)).join("\n");
+    const metadataAndHeadings = [frontmatter.trimEnd(), headings].filter(Boolean).join("\n");
+    return [path.basename(filePath, ".mdx"), metadataAndHeadings];
+  }));
+
+  return {
+    name: "mdx-frontmatter-catalog",
+    resolveId(id) {
+      return id === publicId ? resolvedId : null;
+    },
+    load(id) {
+      if (id !== resolvedId) return null;
+      const files = listMdxFiles(contentRoot);
+      for (const filePath of files) this.addWatchFile(filePath);
+      const catalog = createCatalog(files);
+      return `export const mdxRawSources = ${JSON.stringify(catalog)};`;
+    },
+    configureServer(server) {
+      server.watcher.add(contentRoot);
+    },
+    handleHotUpdate({ file, server }) {
+      if (!file.startsWith(contentRoot) || !file.endsWith(".mdx")) return;
+      const module = server.moduleGraph.getModuleById(resolvedId);
+      if (module) server.moduleGraph.invalidateModule(module);
+      server.ws.send({ type: "full-reload" });
     },
   };
 }
 
 const plugins = [
+  vitePluginMdxRawSources(),
   mdx({
     remarkPlugins: [remarkGfm, remarkMath, remarkFrontmatter],
     rehypePlugins: [rehypeKatex, rehypeSlug, rehypeHighlight],
@@ -165,8 +138,7 @@ const plugins = [
   react(),
   tailwindcss(),
   jsxLocPlugin(),
-  vitePluginManusRuntime(),
-  vitePluginManusDebugCollector(),
+
 ];
 
 export default defineConfig({
@@ -189,11 +161,6 @@ export default defineConfig({
   server: {
     host: true,
     allowedHosts: [
-      ".manuspre.computer",
-      ".manus.computer",
-      ".manus-asia.computer",
-      ".manuscomputer.ai",
-      ".manusvm.computer",
       "localhost",
       "127.0.0.1",
     ],

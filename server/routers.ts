@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { getChapterAudio } from "./chapterAudio";
-import { searchTerms, getTermBySlug, getRelatedTerms } from "./elasticsearch";
 import { systemRouter } from "./_core/systemRouter";
+import { searchTerms, getTermBySlug, getRelatedTerms } from "./typesense";
 import { publicProcedure, router } from "./_core/trpc";
 
 export const appRouter = router({
