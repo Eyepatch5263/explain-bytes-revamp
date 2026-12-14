@@ -1,8 +1,25 @@
+<div align="center">
+
 # Explain Bytes
+
+[![Live Site](https://img.shields.io/badge/Explain%20Bytes-Deployed-2ea44f?style=flat&logo=googlecloud&logoColor=white)](https://docs.pratyushworks.tech)
+[![Frontend](https://img.shields.io/badge/React%2019-Vite%207-61DAFB?style=flat&logo=react&logoColor=white)](https://react.dev)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?style=flat&logo=typescript&logoColor=white)](https://www.typescriptlang.org)
+[![Tailwind CSS](https://img.shields.io/badge/Tailwind%20CSS-v4-06B6D4?style=flat&logo=tailwindcss&logoColor=white)](https://tailwindcss.com)
+[![MDX](https://img.shields.io/badge/Content-MDX%203-1B1F24?style=flat&logo=mdx&logoColor=white)](https://mdxjs.com)
+[![Backend](https://img.shields.io/badge/Node.js-Express%20+%20tRPC-339933?style=flat&logo=nodedotjs&logoColor=white)](https://trpc.io)
+[![Collab](https://img.shields.io/badge/Realtime-Yjs%20+%20Hocuspocus-E66B5B?style=flat&logo=socketdotio&logoColor=white)](https://tiptap.dev/hocuspocus)
+[![Auth](https://img.shields.io/badge/Auth-Auth0-EB5424?style=flat&logo=auth0&logoColor=white)](https://auth0.com)
+[![Database](https://img.shields.io/badge/Cloudflare%20D1-Drizzle%20ORM-F38020?style=flat&logo=cloudflare&logoColor=white)](https://orm.drizzle.team)
+[![Search](https://img.shields.io/badge/Search-Typesense-D90429?style=flat&logo=typesense&logoColor=white)](https://typesense.org)
+[![Cache](https://img.shields.io/badge/Cache-Upstash%20Redis-00E9A3?style=flat&logo=redis&logoColor=white)](https://upstash.com)
+[![TTS](https://img.shields.io/badge/Audio-AWS%20Polly%20+%20S3-FF9900?style=flat&logo=amazonaws&logoColor=white)](https://aws.amazon.com/polly)
+[![Docker](https://img.shields.io/badge/Container-Docker-2496ED?style=flat&logo=docker&logoColor=white)](https://www.docker.com)
+[![Cloud Run](https://img.shields.io/badge/Hosting-Cloud%20Run-4285F4?style=flat&logo=googlecloud&logoColor=white)](https://cloud.google.com/run)
 
 Interactive engineering learning platform combining long-form MDX documentation, visual system simulations, active-recall flashcards, a fast engineering glossary, chapter audio narration, and a real-time collaborative MDX studio.
 
----
+</div>
 
 ## Core Features
 
