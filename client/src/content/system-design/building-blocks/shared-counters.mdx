@@ -8,217 +8,112 @@ category: Building Blocks
 
 # Shared Counters
 
-A **shared counter** tracks a numeric value that is incremented or decremented by many clients concurrently — view counts, like counts, inventory stock levels, active user counts, or rate limiter request counts. In a single-server system, an atomic integer in memory handles this trivially. In a distributed system with millions of writes per second across dozens of servers, a shared counter becomes a serious engineering challenge.
+A **shared counter** records a number that multiple clients update, such as video views, likes, active users, or remaining stock. A local variable is easy to increment on one process; coordinating updates across many machines is harder. The right design depends on how quickly the value must be visible, how accurate it must be, and what happens if a machine or network fails.
 
----
+## Why a single counter can become a bottleneck
 
-## 1. Why Shared Counters Are Hard
-
-### The Naive Approach
-
-Consider counting YouTube video views. The simplest design is a single row in a database:
+A database can safely increment a value without a read-then-write race by doing the addition in one atomic statement:
 
 ```sql
-UPDATE videos SET view_count = view_count + 1 WHERE video_id = 42;
+UPDATE videos
+SET view_count = view_count + 1
+WHERE video_id = 42;
 ```
 
-**Problems at scale:**
-*   **Write contention**: Every view for the same video updates the same row. At 100,000 views per second (a viral video), all writes serialize on a single row lock, creating a massive bottleneck.
-*   **Lock contention**: The database row lock becomes a hot lock. Transactions queue up, latency spikes, and the database becomes unresponsive.
-*   **Single point of failure**: If the database goes down, no views are counted.
+The database prevents two concurrent updates from silently overwriting each other. But all updates to this video still contend for the same record. At sufficiently high traffic, requests queue around that hot record and write capacity becomes limited by that database's layout and hardware. This is a contention problem, not an inevitable failure at a particular request rate.
 
-### The Race Condition Problem
+If an application instead reads the value, adds one, then writes it back, two clients can both read 100 and both write 101. One increment is lost. Use an atomic increment or an appropriate transaction rather than this read-modify-write sequence.
 
-Without proper synchronization, concurrent reads and writes produce incorrect counts:
+## Spread writes with sharded counters
 
+A **sharded counter** splits one logical total across multiple independently updated records, called shards. A writer chooses a shard and atomically increments it; a reader sums the shard values.
+
+For example, a counter with ten shards might look like this:
+
+```text
+video_id | shard_id | count
+42       | 0        | 1042
+42       | 1        | 987
+...      | ...      | ...
 ```
-Thread A: Read count = 100
-Thread B: Read count = 100
-Thread A: Write count = 101
-Thread B: Write count = 101  (should be 102!)
 
-One increment was lost.
-```
-
----
-
-## 2. Sharded Counters
-
-The most effective technique for high-throughput counting is **sharding the counter** — splitting a single counter into $N$ independent shards, each maintained on a different node (or row).
-
-### How Sharded Counters Work
-
-Instead of one counter row, create $N$ shard rows:
-
-```sql
--- Instead of: UPDATE videos SET view_count = view_count + 1 WHERE id = 42
-
--- Create 10 shard rows:
--- video_counter_shards: (video_id, shard_id, count)
--- (42, 0, 0), (42, 1, 0), ..., (42, 9, 0)
-
--- Increment: Pick a random shard
-UPDATE video_counter_shards
-SET count = count + 1
-WHERE video_id = 42 AND shard_id = FLOOR(RANDOM() * 10);
-
--- Read: Sum all shards
-SELECT SUM(count) FROM video_counter_shards WHERE video_id = 42;
-```
+The write path selects a shard (often randomly or by hashing a request identifier) and increments its value. The read path computes the sum. Random selection spreads concurrent writes on average; it does not guarantee equal load at every moment.
 
 <Mermaid chart='flowchart TD[nl]
-    Req1["Increment Request"] -->|"Random shard"| S0["Shard 0: 1,042"][nl]
-    Req2["Increment Request"] -->|"Random shard"| S1["Shard 1: 987"][nl]
-    Req3["Increment Request"] -->|"Random shard"| S2["Shard 2: 1,105"][nl]
-    ReadReq["Read Request"] --> Sum["SUM(all shards) = 3,134"]' />
+    I1[Increment] --> S0[Shard 0][nl]
+    I2[Increment] --> S1[Shard 1][nl]
+    I3[Increment] --> S2[Shard 2][nl]
+    S0 --> R[Sum shard values][nl]
+    S1 --> R[nl]
+    S2 --> R' />
 
-**Why this works:** With 10 shards, the write throughput increases by ~10x because each shard receives only 1/10 of the write traffic. Lock contention is distributed across 10 separate rows instead of being concentrated on one.
+Sharding reduces contention on any one record, but does not promise a fixed or linear throughput gain: storage placement, shard count, transaction costs, and uneven traffic matter. Reads become more expensive as shards are added, and a read across shards may not represent one perfectly synchronized instant unless the storage system provides that consistency. Choose a shard count from measured write load and acceptable read cost; changing it later may require a migration or a period with old and new shard layouts.
 
-**Trade-offs:**
-*   **Reads are more expensive**: Reading the count requires summing all $N$ shards. This is acceptable when reads are far less frequent than writes (which is the case for view counts — you display the count once but increment it on every view).
-*   **Choosing $N$**: More shards = higher write throughput but more expensive reads. Tune $N$ based on your write rate.
+This is useful when writes are frequent, individual updates can be atomic, and reads can aggregate multiple values. It is usually a poor fit for values that must be read and enforced as a single exact constraint, such as preventing inventory from going below zero, unless the design adds coordination or allocates bounded inventory to shards.
 
----
+## Batch updates with local counters
 
-## 3. In-Memory Counters with Periodic Flush
+When small delays or occasional loss are acceptable, an application can accumulate increments locally and periodically send a batch to durable storage. For instance, instead of one database update per view, a server could flush an accumulated increment of 237.
 
-For extremely high-throughput counters (millions of increments per second), even sharded database counters are too slow. Instead, count in **memory** and periodically flush to the database.
+This lowers the number of storage writes, but memory-only increments disappear if the process crashes before flushing. A flush that succeeds but is retried may also be counted twice unless the protocol uses durable queues, unique batch identifiers, or another deduplication mechanism. Reads are stale until pending increments are included. This makes local batching suitable for approximate display metrics, not payments, audit records, or other counts that must be durable and exact.
 
-### Architecture
+The often-quoted write reduction depends on the batch interval, number of servers, and how batches are persisted; there is no universal formula or safe interval. Monitoring flush lag and handling shutdowns and retries are part of the design, not optional details.
 
-<Mermaid chart='flowchart LR[nl]
-    App1["App Server 1[br](Local counter: +237)"] -->|"Flush every 5 sec"| DB[("Database")][nl]
-    App2["App Server 2[br](Local counter: +189)"] -->|"Flush every 5 sec"| DB[nl]
-    App3["App Server 3[br](Local counter: +312)"] -->|"Flush every 5 sec"| DB' />
+## Use Redis for atomic increments
 
-### How In-Memory Flush Works
-
-1.  Each application server maintains an **in-memory counter** for each entity (e.g., `video_42_views = 0`).
-2.  Every incoming view increments the local counter (atomic operation, no network call).
-3.  Every $T$ seconds (e.g., 5 seconds), a background job flushes the accumulated count to the database:
-    ```sql
-    UPDATE videos SET view_count = view_count + 237 WHERE id = 42;
-    ```
-4.  The local counter resets to 0 after flushing.
-
-**Pros:**
-*   Near-zero latency for increments (in-memory operation).
-*   Database write rate is reduced from $R$ writes/sec to $R / (T \times N_{servers})$ writes/sec.
-
-**Cons:**
-*   **Data loss risk**: If a server crashes before flushing, the in-memory count is lost. For view counts, this is acceptable. For financial transactions, it is not.
-*   **Stale reads**: The displayed count lags behind the true count by up to $T$ seconds.
-
-> [!IMPORTANT]
-> This pattern is used by YouTube, Twitter, and Instagram for counts like views, likes, and retweets. These platforms accept a small degree of inaccuracy ("1.2M views" doesn't need to be exact to the last digit) in exchange for massive write throughput.
-
----
-
-## 4. Redis Atomic Counters
-
-**Redis** provides atomic `INCR` and `DECR` commands that are single-threaded and lock-free, making them ideal for shared counters.
+Redis is an in-memory data store with commands such as `INCR` and `INCRBY` that atomically update an integer key. An atomic command avoids the application's read-modify-write race:
 
 ```typescript
-// Increment a counter atomically
-const viewCount = await redis.incr("video:42:views");
-// Returns the new value: 1001
-
-// Increment by a specific amount
+const newCount = await redis.incr("video:42:views");
 await redis.incrby("video:42:views", 10);
-
-// Decrement (e.g., inventory stock)
-await redis.decr("product:99:stock");
-
-// Read the current value
 const count = await redis.get("video:42:views");
 ```
 
-### Why Redis Works Well
+The command is atomic on the Redis primary processing that key. It does not by itself make the value durable across every failure, nor does a single key automatically scale across machines. Persistence settings, replication, failover behavior, and cluster key placement affect durability and throughput. Redis is useful for low-latency counters such as rate-limit state or cached totals when its operational and recovery guarantees match the requirement.
 
-*   **Single-threaded execution**: Redis processes commands sequentially, so `INCR` is naturally atomic — no race conditions.
-*   **In-memory**: Operations complete in ~0.1ms.
-*   **Throughput**: A single Redis instance handles ~100,000 INCR operations per second. With Redis Cluster, this scales linearly.
+Be careful when copying a Redis counter into a database: periodically writing the current total and resetting Redis can lose or double-count updates during races or failures. Safer approaches include recording durable increment batches, using idempotent batch identifiers, or defining Redis as a rebuildable cache whose source of truth is elsewhere. A synchronization job needs an explicit retry and recovery strategy.
 
-### Redis Counter with Periodic Database Sync
+## Estimate unique counts with HyperLogLog
 
-For durability, combine Redis (fast writes) with a database (durable storage):
+A normal counter counts events; it cannot tell whether the same user generated multiple events. To estimate **cardinality** (the number of distinct values), a **HyperLogLog (HLL)** sketch hashes inputs and keeps compact statistical summaries. It uses fixed, small memory for a configured precision rather than storing every identifier. The estimate is not exact; common implementations have a small percentage-scale error, with the precise bound depending on the implementation and configuration.
 
-```
-1. All increments go to Redis:           INCR video:42:views
-2. Every 60 seconds, a sync job:         count = GET video:42:views
-3. Flush to database:                    UPDATE videos SET view_count = {count}
-4. Optionally reset Redis counter:       SET video:42:views 0
-```
+Redis offers `PFADD` and `PFCOUNT` commands, for example:
 
----
-
-## 5. Approximate Counting: HyperLogLog
-
-Sometimes you don't need an exact count — you need an **approximate count of unique items**. For example: "How many unique users visited this page today?" Storing every user ID in a set consumes enormous memory. **HyperLogLog** (HLL) provides an approximate count using a fixed ~12 KB of memory, regardless of the number of unique elements.
-
-### How It Works (Simplified)
-
-HyperLogLog exploits a statistical property of random numbers: if you hash each element and track the maximum number of leading zeros in the binary hash values, you can estimate the cardinality (unique count) of the set.
-
-```
-# Redis HyperLogLog
-PFADD page:home:visitors "user_1"     # Add user to the HLL
-PFADD page:home:visitors "user_2"
-PFADD page:home:visitors "user_1"     # Duplicate — does not increase count
-PFCOUNT page:home:visitors            # Returns: ~2 (approximate unique count)
+```text
+PFADD page:home:visitors user_1
+PFADD page:home:visitors user_2
+PFADD page:home:visitors user_1  # Duplicate does not represent a new unique user
+PFCOUNT page:home:visitors      # Approximate distinct count
 ```
 
-| Feature | Exact Set (Redis SET) | HyperLogLog |
-| :--- | :--- | :--- |
-| **Memory for 1M unique items** | ~50 MB | 12 KB |
-| **Accuracy** | Exact | ~0.81% standard error |
-| **Merge multiple counters** | Possible (SUNION) | Possible (PFMERGE) |
-| **Best For** | When exactness is required | Unique visitor counts, unique event counts |
+HLLs are useful for analytics such as daily unique visitors when a small estimation error is acceptable. They cannot return the identities in the set, remove an individual member, or provide an exact result. Exact sets use memory proportional to the number of distinct items, but are necessary when membership or exactness matters. HLL sketches can generally be merged to estimate the union of groups.
 
----
+## Replicate counters with CRDTs
 
-## 6. CRDTs: Conflict-Free Replicated Data Types
+A **conflict-free replicated data type (CRDT)** is a data structure designed so replicas can accept updates independently and later merge them consistently, given the required state is eventually exchanged. This can be useful across regions or during network partitions, when coordinating every increment would add latency or block updates.
 
-In a globally distributed system where counters exist in multiple data centers with no central coordinator, **CRDTs** (Conflict-Free Replicated Data Types) provide eventual consistency without coordination.
+A **G-Counter** (grow-only counter) tracks a component per replica. Each replica increases only its own component; when replicas exchange state, they merge each component by taking the maximum. The total is the sum of the merged components:
 
-### G-Counter (Grow-Only Counter)
-
-Each node maintains its own counter. The global count is the sum of all node-local counts. Nodes periodically exchange their state and merge by taking the maximum of each node's count.
-
-```
-Node A: { A: 5, B: 0, C: 0 }  →  local count = 5
-Node B: { A: 0, B: 3, C: 0 }  →  local count = 3
-Node C: { A: 0, B: 0, C: 7 }  →  local count = 7
-
-After merge (take max of each key):
-All nodes: { A: 5, B: 3, C: 7 }  →  global count = 15
+```text
+Replica A: {A: 5, B: 0}    Replica B: {A: 0, B: 3}
+After state exchange: {A: 5, B: 3}    Total: 8
 ```
 
-Because the merge function is **commutative** and **idempotent** (merging in any order, any number of times, produces the same result), G-Counters never have conflicts.
+The merge is idempotent (repeating it changes nothing) and order-independent, so duplicated or reordered state exchange does not inflate the result. It is not instantly globally current: a replica that has not received another's updates will show a lower total.
 
-### PN-Counter (Positive-Negative Counter)
+A **PN-Counter** supports increments and decrements by keeping positive and negative grow-only components; its value is the positive total minus the negative total. This does not automatically enforce constraints such as “stock must never be negative.” Such constraints require coordination, reservation, or a design that partitions rights to decrement.
 
-A PN-Counter supports both increment and decrement by maintaining two G-Counters: one for increments (P) and one for decrements (N). The true count is $P - N$.
+CRDT counter state can grow with the number of replicas and may need careful replica identity and retirement rules. Use one when offline or multi-region updates and eventual convergence are valuable, and the application can tolerate delayed convergence. It is not a shortcut to exact, instantly consistent global reads. CRDT behavior is implementation-specific; verify the guarantees of the database or library rather than assuming all counters named “distributed” work this way.
 
-```
-Increments (P): { A: 10, B: 5 }  →  Total P = 15
-Decrements (N): { A: 2,  B: 1 }  →  Total N = 3
+## Choose a strategy by its guarantees
 
-Counter value = 15 - 3 = 12
-```
+| Need | Possible approach | Main tradeoff |
+| --- | --- | --- |
+| Modest write rate and an exact serialized total | Atomic database increment | Simple, but a hot record can limit write throughput |
+| Higher write rate with aggregate reads | Sharded counter | More write distribution; reads and migrations are more involved |
+| Fewer writes for a tolerant metric | Batched local increments | Staleness and loss/duplicate risks unless batches are made durable and idempotent |
+| Fast counter state or rate-limit operations | Redis atomic commands | Low latency, but persistence, failover, and scale depend on configuration |
+| Approximate number of distinct items | HyperLogLog | Compact estimate; not exact and cannot list members |
+| Independent regional/offline increments | G-Counter or PN-Counter CRDT | Eventual convergence; not an immediate global total or a constraint mechanism |
 
-> [!TIP]
-> CRDTs are used in systems like **Riak**, **Redis (CRDTs in Redis Enterprise)**, and **Cassandra counters**. Mention them in system design interviews when discussing multi-region counters or offline-first applications.
-
----
-
-## 7. Choosing the Right Counter Strategy
-
-| Requirement | Strategy | Example Use Case |
-| :--- | :--- | :--- |
-| Low write rate, exact count | Single database row | User profile: "Total posts: 42" |
-| High write rate, exact count | Sharded counters (database) | E-commerce: "Items in stock: 500" |
-| Very high write rate, approximate OK | In-memory + periodic flush | Video views: "1.2M views" |
-| Extreme throughput, low latency | Redis atomic counters | Rate limiting: "Requests this minute: 87/100" |
-| Unique count estimation | HyperLogLog | Unique daily visitors: "~2.3M" |
-| Multi-region, no coordinator | CRDTs (G-Counter / PN-Counter) | Global like count across data centers |
+Before choosing, answer three questions: must every increment survive a process or node failure; how stale may reads be; and must updates preserve a hard invariant such as nonnegative inventory? Those answers determine whether batching and eventual consistency are acceptable, or whether updates need durable logging, coordination, or a transactional source of truth.

@@ -8,209 +8,112 @@ category: Building Blocks
 
 # Distributed Search
 
-Every application eventually needs search — finding products in an e-commerce catalog, searching emails, querying logs, or autocompleting usernames. When the dataset grows beyond what a single machine can handle, you need a **distributed search engine** that splits the index across multiple nodes and queries them in parallel.
+Search is how an application finds useful records from words or phrases rather than only from a known identifier. A product catalog might need to find “wireless headphones” even when the words appear in a different order, rank the best matches first, and tolerate a typo. A **search engine** is a system optimized for this kind of retrieval. When its data or traffic outgrows one machine, it can partition the search index across machines and combine their results.
+
+A search engine is often a secondary index: the application keeps authoritative records in its database and sends searchable fields to the search system. That separation is a common choice, not a universal rule; the right source of truth depends on durability, consistency, and transaction requirements.
 
 ---
 
-## 1. Why Not Just Use SQL LIKE?
+## Why a text search index can help
 
-The naive approach to search is a SQL query:
+A query such as `WHERE name LIKE '%wireless%'` may require a database to inspect many rows. Whether it can use an index depends on the database, index type, collation, and pattern: a leading wildcard often prevents a conventional B-tree index from helping, while full-text indexes, trigram indexes, or specialized search extensions can handle some text queries efficiently.
 
-```sql
-SELECT * FROM products WHERE name LIKE '%wireless headphones%';
-```
+The key difference is the workload. Relational databases are excellent at structured queries and transactions; search engines commonly provide text analysis, relevance ranking, and features such as typo tolerance. Neither category is categorically better, and many systems use both.
 
-This fails at scale for several reasons:
+## Inverted indexes: from words to documents
 
-| Problem | Explanation |
+An **inverted index** maps each analyzed term to the documents that contain it. The list of documents for a term is called its **posting list**. For example:
+
+| Document | Text |
 | :--- | :--- |
-| **Full table scan** | `LIKE '%keyword%'` cannot use a B-Tree index. The database scans every row, which is $O(N)$ — unusable on tables with millions of rows. |
-| **No relevance ranking** | SQL returns all matches equally. It cannot rank "Wireless Noise-Cancelling Headphones" higher than "Headphone Stand with Wireless Charger." |
-| **No fuzzy matching** | `LIKE` is exact. A search for "headphnes" (typo) returns zero results. |
-| **No tokenization** | `LIKE` treats the entire string as a pattern. It cannot match "noise cancelling wireless" against "wireless noise-cancelling headphones" because the word order differs. |
+| 1 | The quick brown fox |
+| 2 | The brown dog |
+| 3 | The quick dog jumps |
 
-Search engines solve all of these problems using an **inverted index**.
+A simplified index might be:
 
----
-
-## 2. The Inverted Index
-
-An inverted index is the core data structure behind every search engine. Instead of mapping documents to words (like a database row), it maps **words to documents**.
-
-### How It's Built
-
-Given these documents:
-
-```
-Doc 1: "The quick brown fox"
-Doc 2: "The brown dog"
-Doc 3: "The quick dog jumps"
-```
-
-The inverted index is:
-
-| Term | Document IDs (Posting List) |
+| Term | Documents containing the term |
 | :--- | :--- |
-| `the` | [1, 2, 3] |
 | `quick` | [1, 3] |
 | `brown` | [1, 2] |
 | `fox` | [1] |
 | `dog` | [2, 3] |
 | `jumps` | [3] |
 
-To search for "quick dog", the engine:
-1.  Looks up `quick` → [1, 3]
-2.  Looks up `dog` → [2, 3]
-3.  Intersects the sets → [3] (Doc 3 contains both words)
+For “quick dog,” the engine retrieves the two posting lists and combines them according to the query semantics. An AND query finds their intersection, document 3; an OR query finds their union, documents 1, 2, and 3. Real engines store additional information—such as term positions and frequencies—for phrase matching and ranking.
 
-This lookup is $O(1)$ per term (hash map) and $O(K)$ for intersection (where $K$ is the posting list length) — dramatically faster than scanning every document.
+Looking up a term does not make the whole search constant-time. Cost depends on the index structure and the posting lists that must be read, filtered, scored, and sorted. Common terms can have very large lists; compression, caching, pruning, and top-result algorithms help control the work.
 
-### The Indexing Pipeline
+## How text becomes searchable
 
-Before building the inverted index, raw text goes through a processing pipeline:
+Before indexing, an **analyzer** turns text into terms. An analyzer typically combines tokenization (splitting text), normalization (such as lowercasing), and optional language-specific processing. The same analysis rules should generally be considered for both indexing and querying so that the two sides agree on what a term means.
 
-```
-Raw text: "The Quick Brown Fox's Jumps!"
-                    │
-                    ▼
-1. Tokenization:    ["The", "Quick", "Brown", "Fox's", "Jumps!"]
-                    │
-                    ▼
-2. Lowercasing:     ["the", "quick", "brown", "fox's", "jumps!"]
-                    │
-                    ▼
-3. Punctuation:     ["the", "quick", "brown", "foxs", "jumps"]
-                    │
-                    ▼
-4. Stop words:      ["quick", "brown", "foxs", "jumps"]
-   (remove "the")
-                    │
-                    ▼
-5. Stemming:        ["quick", "brown", "fox", "jump"]
-   ("foxs"→"fox", "jumps"→"jump")
-```
+For example, “The Quick Brown Foxes!” could be lowercased and tokenized as `the`, `quick`, `brown`, `foxes`. A configured analyzer might remove `the` as a stop word and stem `foxes` to `fox`. These choices are application-specific: removing common words can save space, but those words may matter in names or phrases; stemming can improve recall but may produce surprising matches. Languages, punctuation, accents, identifiers, and product codes often need different analyzers.
 
-*   **Tokenization**: Splits text into individual words (tokens).
-*   **Lowercasing**: Normalizes case so "Quick" matches "quick".
-*   **Stop word removal**: Removes common words like "the", "is", "at" that don't add search value.
-*   **Stemming/Lemmatization**: Reduces words to their root form. "running", "runs", "ran" all become "run".
+**Fuzzy matching** is not automatic just because an index is inverted. It may be implemented using edit-distance queries, alternative token generation, or other strategies. Fuzzy expansion can be expensive, so systems commonly limit the allowed distance or the number of expanded terms.
 
----
+## Ranking: deciding which match is best
 
-## 3. Relevance Scoring: TF-IDF and BM25
+A query can match many documents, so a search engine assigns a score and returns the strongest candidates. A useful intuition is that a term matters more when it occurs in a document, but less when it occurs in nearly every document. **Term frequency–inverse document frequency (TF-IDF)** captures this intuition: term frequency reflects occurrences in a document, while inverse document frequency reflects how widely the term is distributed across the collection.
 
-When a user searches for "brown fox", multiple documents may match. The search engine must **rank** results by relevance.
+Production systems often use **BM25**, a related probabilistic ranking function. It gives diminishing returns for repeated occurrences of a term and adjusts for document length, so a very long document does not win merely because it contains more words. Actual relevance also depends on configuration: field boosts, phrase matches, filters, freshness, business rules, and the quality of the analyzed text can all affect ordering. There is no universally correct ranking formula; evaluate it against the searches and outcomes that matter to the application.
 
-### TF-IDF (Term Frequency - Inverse Document Frequency)
+## Sharding and replicas
 
-TF-IDF scores a term's importance in a document relative to the entire corpus:
+A **shard** is a partition of an index. With document-based sharding, each shard contains an index for a subset of documents. A **coordinator** receives a query, sends it to the relevant shard copies, collects local candidates, and merges them into a final result set.
 
-<Math block formula="\text{TF-IDF}(t, d) = \text{TF}(t, d) \times \text{IDF}(t)" />
+<Mermaid chart="flowchart TD[nl]
+    Client[Search request] --> Coordinator[Coordinator][nl]
+    Coordinator -->|Query| ShardA[Shard A: document subset][nl]
+    Coordinator -->|Query| ShardB[Shard B: document subset][nl]
+    ShardA -->|Local top results| Coordinator[nl]
+    ShardB -->|Local top results| Coordinator[nl]
+    Coordinator -->|Merge and select| Client[Ranked response]" />
 
-*   **TF (Term Frequency)**: How often does the term appear in this document? A document mentioning "fox" 5 times is more about foxes than one mentioning it once.
-*   **IDF (Inverse Document Frequency)**: How rare is this term across all documents? The word "the" appears everywhere (low IDF = low value). The word "fox" appears in few documents (high IDF = high value).
+This scatter-and-gather design makes a larger corpus searchable in parallel, but a query may need to visit every shard. More shards can increase parallelism and placement flexibility, while also adding coordination, network, and resource overhead. Shard count and size are capacity-planning choices, not a guarantee that adding shards makes every query faster.
 
-<Math block formula="\text{IDF}(t) = \log\frac{N}{df(t)}" />
+Document-based sharding is common because each shard can independently evaluate the whole query against its documents. **Term-based sharding** instead partitions terms across machines; it can reduce the number of destinations for some queries, but coordinating terms and results is more complex and unevenly frequent terms can create hotspots.
 
-Where $N$ is the total number of documents and $df(t)$ is the number of documents containing term $t$.
+A **replica** is another copy of a shard. Replicas can provide another serving copy and help maintain availability when a node fails; they can also increase read capacity when the workload and routing allow it. They consume storage and require write propagation. Replication does not by itself guarantee zero data loss or uninterrupted service: outcomes depend on acknowledgment policy, failure detection, replica placement, and recovery behavior.
 
-### BM25 (Best Matching 25)
+## A distributed search request, step by step
 
-BM25 is the modern, improved version of TF-IDF used by Elasticsearch and most production search engines. It adds two refinements:
+1. The client sends a query to a coordinator node.
+2. The coordinator selects a copy of each shard and sends the query to those copies.
+3. Each shard searches its local index, scores candidates, and returns a bounded set of results.
+4. The coordinator merges the candidates and returns the requested page.
 
-1.  **Diminishing returns for term frequency**: A document mentioning "fox" 100 times isn't 100x more relevant than one mentioning it once. BM25 uses a saturation function that flattens out after a few occurrences.
-2.  **Document length normalization**: Longer documents naturally contain more term matches. BM25 normalizes scores by document length so short, focused documents aren't penalized.
+The merge matters: shard-local scores are not always directly comparable if their statistics differ. Search products address this through their scoring and search modes, and some modes trade extra work for more globally consistent scoring. Deep pagination can also become expensive because shards may each need to retain and send many candidates; cursor-style pagination or search-after approaches are often preferable for traversing large result sets.
 
-> [!TIP]
-> You don't need to memorize the BM25 formula for system design interviews. What matters is understanding that search engines rank results by term rarity (IDF) and term frequency (TF), with diminishing returns and length normalization.
+## Elasticsearch concepts and indexing behavior
 
----
+Elasticsearch is a distributed search engine built on Apache Lucene. Its core terms are:
 
-## 4. Distributing the Search Index
-
-A single machine cannot hold the inverted index for billions of documents. The index must be **sharded** across multiple nodes.
-
-### Sharding Strategies
-
-<Mermaid chart='flowchart TD[nl]
-    Query["Search Query"] --> Coordinator["Coordinator Node"][nl]
-    Coordinator -->|"Scatter"| Shard1["Shard 1[br](Docs 1-1M)"][nl]
-    Coordinator -->|"Scatter"| Shard2["Shard 2[br](Docs 1M-2M)"][nl]
-    Coordinator -->|"Scatter"| Shard3["Shard 3[br](Docs 2M-3M)"][nl]
-    Shard1 -->|"Top 10 results"| Coordinator[nl]
-    Shard2 -->|"Top 10 results"| Coordinator[nl]
-    Shard3 -->|"Top 10 results"| Coordinator[nl]
-    Coordinator -->|"Merge and re-rank"| Results["Final Top 10"]' />
-
-#### Document-Based Sharding (Most Common)
-Each shard holds a complete inverted index for a **subset of documents**. A search query is broadcast to all shards (scatter), each shard returns its top-K results, and the coordinator merges and re-ranks them (gather).
-
-*   **Pros**: Each shard is independent and self-contained. Adding a shard is simple.
-*   **Cons**: Every query must hit every shard, even if only one shard has relevant results.
-
-#### Term-Based Sharding
-Each shard holds the inverted index for a **subset of terms**. A query for "brown fox" sends "brown" to Shard A and "fox" to Shard B. The results are intersected by the coordinator.
-
-*   **Pros**: A query only hits the shards that contain its terms.
-*   **Cons**: Complex coordination. Hot terms (e.g., "the") create hot shards.
-
-### Replication for Availability
-
-Each shard is replicated to multiple nodes. Read queries can be load-balanced across replicas, increasing throughput. If a replica fails, other replicas serve the same shard.
-
----
-
-## 5. Elasticsearch Architecture
-
-Elasticsearch is the most widely used distributed search engine. Understanding its architecture is essential for system design.
-
-### Core Concepts
-
-| Concept | Description |
+| Term | Meaning |
 | :--- | :--- |
-| **Index** | A collection of documents with a shared schema (like a database table). Example: `products`, `logs-2024-01`. |
-| **Document** | A single JSON record within an index (like a database row). |
-| **Shard** | A partition of an index. An index with 5 shards distributes its inverted index across 5 nodes. |
-| **Replica** | A copy of a shard for fault tolerance and read scaling. |
-| **Cluster** | A group of nodes that together hold all the data and provide search and indexing capabilities. |
+| **Index** | A named collection of documents and its mappings and settings; conceptually similar to a table for some uses, but not identical. |
+| **Document** | A JSON object indexed for retrieval. |
+| **Shard** | A Lucene index partition that holds part of an Elasticsearch index. |
+| **Primary shard** | The shard copy that accepts indexing operations before they are propagated to replicas. |
+| **Replica shard** | A copy of a primary shard, used for resilience and potentially additional search capacity. |
+| **Node / cluster** | A node is one running Elasticsearch instance; a cluster is a group of nodes working together. |
 
-### Write Path
+For a typical indexed write, Elasticsearch routes a document to a primary shard, applies the operation, and propagates it to replicas according to the configured replication and acknowledgment behavior. The request’s success response depends on that configuration and cluster state; it should not be summarized as “all replicas always acknowledge.” The data may also take time to become visible to search.
 
-```
-1. Client sends: POST /products/_doc { "name": "Wireless Headphones", ... }
-2. Coordinator node hashes the document ID to determine the target shard.
-3. Document is written to the PRIMARY shard.
-4. Primary shard replicates to REPLICA shards.
-5. Once all replicas acknowledge, the write is confirmed to the client.
-6. A background "refresh" process (default: every 1 second) makes the document searchable.
-```
+Elasticsearch is commonly described as **near-real-time** for search. A refresh opens newly written segments for search, so a successful indexing response does not necessarily mean the document is immediately visible to a search request. Refresh timing is configurable and can be influenced by workload and explicit refresh choices. This visibility delay is distinct from durability and write acknowledgment.
 
-### Read Path (Search)
+During search, a coordinator queries shard copies, each shard returns candidates, and the coordinator merges them. The request’s consistency, scoring, and latency characteristics depend on the query, shard layout, routing, replica state, and refresh visibility.
 
-```
-1. Client sends: GET /products/_search { "query": { "match": { "name": "headphones" } } }
-2. Coordinator broadcasts the query to one replica of each shard (scatter).
-3. Each shard searches its local inverted index and returns top-K results.
-4. Coordinator merges results from all shards, re-ranks globally, and returns final top-K.
-```
+## Choosing between a database and a search engine
 
-> [!IMPORTANT]
-> Elasticsearch is **near real-time**, not real-time. After indexing a document, there is a ~1 second delay (the "refresh interval") before it appears in search results. This is because Lucene (the underlying library) writes new segments to disk periodically for performance.
+Use the simplest system that meets the query and operational requirements. A database may already support the needed full-text search; a dedicated search engine is useful when its analysis, ranking, filtering, scale, or query features justify the added operational and data-synchronization cost.
 
----
+| Need | Consider |
+| :--- | :--- |
+| Exact lookup by a unique identifier | A database index is usually a natural fit. |
+| Structured filters, joins, and transactional updates | A relational database is often appropriate; capabilities vary by database. |
+| Relevance-ranked text, phrase search, or typo tolerance | A database full-text feature or a dedicated search engine, based on feature and scale needs. |
+| Facets, autocomplete, or high-volume log exploration | A search engine may provide useful specialized indexing and query features. |
+| Strong multi-record transaction guarantees | Keep the transaction in a database or another system designed for that guarantee. |
 
-## 6. When to Use a Search Engine vs. a Database
-
-| Scenario | Use Database | Use Search Engine |
-| :--- | :--- | :--- |
-| Exact key lookup (`WHERE id = 42`) | Yes | No (overkill) |
-| Full-text search ("wireless headphones") | No | Yes |
-| Fuzzy/typo-tolerant search ("headphnes") | No | Yes |
-| Faceted filtering (brand, price range, color) | Possible but slow | Yes (optimized) |
-| Autocomplete / typeahead | Possible | Yes (edge n-grams) |
-| Log analytics (search across TB of logs) | No | Yes (Elasticsearch + Kibana) |
-| Transactional writes (ACID) | Yes | No (eventually consistent) |
-| Primary data store | Yes | No (use as secondary index) |
-
-> [!WARNING]
-> Never use Elasticsearch as your **primary data store**. It does not provide ACID transactions, and data loss is possible during node failures. Always keep the source of truth in a database (PostgreSQL, MySQL) and replicate data to Elasticsearch for search capabilities.
+When a database is the source of truth and a search engine is a secondary index, changes must be propagated reliably. A common design is to record changes in a transactional outbox and asynchronously consume them into the search index. This avoids pretending that two independent systems update atomically, but introduces indexing lag, retries, and reconciliation needs. Some applications may instead choose a search product as a primary store after evaluating its guarantees and limitations; there is no blanket rule that it must never be used that way.

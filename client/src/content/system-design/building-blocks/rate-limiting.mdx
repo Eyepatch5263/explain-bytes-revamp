@@ -8,320 +8,106 @@ category: Building Blocks
 
 # Rate Limiting
 
-**Rate limiting** is a defensive mechanism that controls how many requests a client (user, IP address, or API key) can make to your system within a given time window. Without it, a single misbehaving client — whether an attacker or a buggy script — can consume all your server resources, crashing the service for everyone.
-
-Think of it like a highway toll booth. Even if a million cars want to enter the highway at once, the toll booth only allows a fixed number through per minute. The rest must wait in line. Rate limiting is your system's toll booth.
-
----
-
-## 1. Why Rate Limiting Matters
-
-| Threat | Without Rate Limiting | With Rate Limiting |
-| :--- | :--- | :--- |
-| **DDoS Attacks** | Millions of requests flood servers, causing downtime. | Excess requests are rejected with `429 Too Many Requests`. |
-| **Brute Force Login** | Attacker tries 100,000 password combinations per second. | After 5 failed attempts, the account is locked for 15 minutes. |
-| **API Abuse** | A buggy client polls your API 1,000 times per second. | Client is throttled to 100 requests per minute. |
-| **Cost Control** | A single tenant on a shared cloud platform consumes all resources. | Each tenant gets a fair share of server capacity. |
+**Rate limiting** sets a maximum pace for requests, usually for a particular user, API key, IP address, or operation. It is a control on how much work a client may ask the service to do—not a guarantee that the service can withstand every attack. A client that goes over its limit may be rejected, delayed, or asked to retry later.
 
----
+For example, a service might allow a user to make 100 requests per minute. That rule can protect an expensive endpoint, contain a buggy client, and give tenants a more predictable share of capacity. It does not replace authentication, abuse detection, or network-level defenses against a large distributed denial-of-service (DDoS) attack.
 
-## 2. Where to Place the Rate Limiter
+## Where to enforce a limit
 
-<Mermaid chart='flowchart LR[nl]
-    Client["Client"] --> Gateway["API Gateway / Load Balancer[br](Rate Limiter Here)"][nl]
-    Gateway --> App1["App Server 1"][nl]
-    Gateway --> App2["App Server 2"][nl]
-    Gateway --> App3["App Server 3"]' />
+A gateway or edge proxy can reject requests before they consume application resources. Application middleware can apply rules that depend on authenticated identity or business context. Many systems combine both: a coarse edge limit plus stricter limits on selected operations.
 
-The rate limiter is typically placed at the **edge** of your system — in the API Gateway or Load Balancer — before requests reach your application servers. This ensures malicious traffic is blocked as early as possible, saving backend resources.
+<Mermaid chart="flowchart LR[nl]    Client --> Edge[Gateway or proxy: coarse limits][nl]    Edge --> App[Application: identity and endpoint rules][nl]    App --> State[(Shared limit state, when needed)]" />
 
-*   **API Gateway (Recommended)**: Services like AWS API Gateway, Kong, and NGINX have built-in rate limiting. This is the standard production approach.
-*   **Application Middleware**: Rate limiting logic inside your application code (e.g., Express middleware). Simpler for small projects, but doesn't scale well because each server instance needs shared state.
-*   **Client-Side (Complementary)**: Well-behaved clients implement their own rate limiting (e.g., exponential backoff on `429` responses). This reduces unnecessary network traffic but cannot be relied upon for security.
+| Location | Useful when | Tradeoff |
+| --- | --- | --- |
+| Gateway or proxy | You want a common first line of protection across services | It may not know application-specific identities or rules; configuration and state sharing vary by product |
+| Application middleware | Limits depend on a logged-in user, tenant, or operation | Each application instance must coordinate state for a consistent shared limit |
+| Client | The client can avoid unnecessary retries and smooth its own traffic | It is cooperative behavior, not enforcement; an untrusted client can ignore it |
 
----
+## Common rate-limit algorithms
 
-## 3. Rate Limiting Algorithms
+An algorithm defines what counts as a request, how the limit changes over time, and whether short bursts are permitted. The right choice depends on the desired burst behavior, precision, memory, and implementation cost. No algorithm is universally best.
 
-### Algorithm 1: Token Bucket
+### Token bucket: allow controlled bursts
 
-The Token Bucket is the most widely used rate-limiting algorithm in production. It is used by AWS, Stripe, and most API gateways.
+A **token bucket** stores up to a fixed number of tokens. Tokens are replenished at a configured rate, and each request consumes one (or more, if requests have different costs). A request is admitted if enough tokens are available. Otherwise, it is rejected or delayed, depending on the system.
 
-**How it Works:**
-1.  Imagine a bucket that holds a maximum of `N` tokens (the **bucket capacity**).
-2.  Tokens are added to the bucket at a fixed rate (the **refill rate**), e.g., 10 tokens per second.
-3.  Each incoming request takes one token from the bucket.
-4.  If the bucket has tokens, the request is allowed.
-5.  If the bucket is empty, the request is rejected (or queued).
+Suppose the bucket holds 20 tokens and refills at 2 tokens per second. After being idle long enough to fill, a client can make a burst of up to 20 requests; over time, the refill rate limits its sustained pace. Capacity controls burst size, while refill rate controls long-run throughput.
 
-<Mermaid chart='flowchart TD[nl]
-    Refill["Token Refill[br](10 tokens/sec)"] --> Bucket["Token Bucket[br](Max: 50 tokens)"][nl]
-    Request["Incoming Request"] --> Check{"Tokens > 0?"}[nl]
-    Check -->|Yes| Allow["Allow Request[br](Remove 1 token)"][nl]
-    Check -->|No| Reject["Reject: 429 Too Many Requests"]' />
+This is useful for APIs that should tolerate brief bursts without allowing sustained overload. It requires keeping a token balance and last-refill time per limiting key. In a distributed service, concurrent updates to that state need coordination. A limiter that queues instead of rejecting also needs a bounded queue and a policy for requests that wait too long.
 
-**Why it's popular:** The Token Bucket naturally handles **bursts**. If a user has been idle, their bucket is full, so they can make a burst of requests. Over time, the refill rate enforces the average limit.
+### Fixed window: simple counters with a boundary effect
 
-```typescript
-class TokenBucket {
-    private tokens: number;
-    private lastRefillTime: number;
+A **fixed window** divides time into aligned intervals, such as each calendar minute, and counts requests within the current interval. It is straightforward and compact: for each client and window, store a counter and expire it when the window ends.
 
-    constructor(
-        private maxTokens: number,    // Bucket capacity (e.g., 50)
-        private refillRate: number     // Tokens added per second (e.g., 10)
-    ) {
-        this.tokens = maxTokens;
-        this.lastRefillTime = Date.now();
-    }
+Its weakness is the boundary effect. With a limit of 100 per minute, a client could send 100 requests just before the minute changes and another 100 just after. The client stays within each individual window but sends 200 requests in a short span. Fixed windows work when simplicity matters and this burst is acceptable; otherwise use a smoother or more precise policy.
 
-    allowRequest(): boolean {
-        this.refill();
-        if (this.tokens > 0) {
-            this.tokens -= 1;
-            return true;  // Request allowed
-        }
-        return false;     // Rate limited
-    }
+### Sliding-window log: precise rolling counts
 
-    private refill(): void {
-        const now = Date.now();
-        const elapsed = (now - this.lastRefillTime) / 1000; // seconds
-        const tokensToAdd = elapsed * this.refillRate;
-        this.tokens = Math.min(this.maxTokens, this.tokens + tokensToAdd);
-        this.lastRefillTime = now;
-    }
-}
-```
+A **sliding window log** stores the timestamp of each accepted request. For a new request, discard timestamps older than the rolling interval, count those that remain, and admit the request only if the count is below the limit. Unlike a fixed window, this directly enforces a rolling rule such as “no more than 100 requests in any 60-second period.”
 
----
+The cost is state proportional to recent requests, plus work to expire and count them. A sorted set or similar time-ordered structure can help, but exact costs depend on the data structure and implementation. This approach is useful when the rolling limit must be precise and the request volume and state cost are manageable.
 
-### Algorithm 2: Fixed Window Counter
+### Sliding-window counter: a compact estimate
 
-The simplest rate-limiting algorithm. It divides time into fixed-size windows (e.g., 1-minute intervals) and counts requests in each window.
+A **sliding-window counter** combines counts from the current and previous fixed windows, weighting the previous count by the fraction of that window that overlaps the rolling interval. It uses much less state than storing every timestamp, but it estimates the rolling count rather than calculating it exactly.
 
-**How it Works:**
-1.  Divide time into windows: `[00:00 - 00:59]`, `[01:00 - 01:59]`, etc.
-2.  Maintain a counter for each window.
-3.  When a request arrives, increment the counter for the current window.
-4.  If the counter exceeds the limit, reject the request.
-5.  When a new window starts, the counter resets to 0.
+For a one-minute interval, suppose the previous minute had 80 requests and 25% of that minute remains relevant. If the current minute has 30 requests so far, the estimate is `80 × 0.25 + 30 = 50`. This smooths the fixed-window boundary effect, but traffic within each counted window is not known precisely, so the estimate can differ from the true rolling count. Use it when approximate smoothing is an acceptable tradeoff.
 
-```
-Window:  [12:00:00 - 12:00:59]  |  [12:01:00 - 12:01:59]
-Limit:   100 requests per minute
-Counter:    87                   |        0 (reset)
-```
+| Algorithm | State per client | Burst and accuracy characteristics | Typical fit |
+| --- | --- | --- | --- |
+| Token bucket | Small | Allows a configured burst; sustained rate is bounded by refill | APIs that should absorb short bursts |
+| Fixed window | Small | Simple, but can allow a burst across a boundary | Coarse quotas where boundary bursts are acceptable |
+| Sliding-window log | Grows with requests in the interval | Precise rolling count, with higher state and update cost | Strict rolling limits at manageable volume |
+| Sliding-window counter | Small | Approximate rolling count; smoother than fixed windows | High-volume limits where approximation is acceptable |
 
-**Pros:**
-*   Extremely simple. Only requires storing a single counter and a timestamp.
-*   Very low memory: one counter per client per window.
+## Coordinating limits across servers
 
-**Cons: The Boundary Problem:**
+If each application server keeps an independent counter, a client may receive a larger effective allowance by reaching multiple servers. A **shared state store** can coordinate counters or token state across instances. Redis is one common option; a database or specialized gateway may also be appropriate depending on throughput, latency, durability, and operational needs.
 
-The critical flaw of fixed windows is that a client can make **double the allowed requests** at the boundary between two windows:
+<Mermaid chart="flowchart LR[nl]    Client --> LB[Load balancer][nl]    LB --> A[App instance A][nl]    LB --> B[App instance B][nl]    A --> S[(Shared limiter state)][nl]    B --> S" />
 
-```
-Limit: 100 requests per minute
+The state update must be atomic: checking the current count and consuming capacity should act as one indivisible operation. Otherwise, two concurrent requests can both observe one remaining slot and both be admitted. Redis scripts or transactions can implement an atomic check-and-update, but the exact guarantees depend on the storage topology, scripting/transaction semantics, failover behavior, and how the application handles retries. Atomicity on one Redis primary does not by itself make updates globally linearizable across independent regions or eliminate every failure mode.
 
-Window 1: [12:00:00 - 12:00:59]
-  └── User sends 0 requests for the first 59 seconds.
-  └── User sends 100 requests at 12:00:55 → All allowed
+A fixed-window implementation might use one key per client and window. Increment the counter atomically, set its expiration when it is first created, and admit only if the resulting count is within the configured limit. Be careful to avoid a gap between increment and expiry setup: a crash or partial failure there can leave a key without the intended lifetime. Use a single atomic script/transaction or an expiry strategy that safely addresses that case. Keys also need bounded cardinality and an appropriate expiration policy to avoid unbounded state growth.
 
-Window 2: [12:01:00 - 12:01:59]
-  └── User sends 100 requests at 12:01:00 → All allowed
+### What happens when the limiter is unavailable?
 
-Result: 200 requests in a 5-second span! The "100 per minute" limit is violated.
-```
+A distributed limiter adds a dependency to the request path. If that store is slow or unavailable, choose behavior deliberately:
 
----
+- **Fail closed:** reject or defer requests when the limit cannot be checked. This protects a sensitive or costly operation, but reduces availability.
+- **Fail open:** allow requests when the check fails. This keeps the service available, but temporarily removes that protection and can increase load or cost.
+- **Use a local fallback:** enforce approximate per-instance limits while shared state recovers. The aggregate allowance may exceed the intended limit because instances do not share the fallback counters.
 
-### Algorithm 3: Sliding Window Log
+The choice can vary by endpoint. Set short timeouts, monitor limiter errors and latency, and avoid retries that amplify an outage. Decide whether limits must be exact across regions; stronger coordination can add latency and operational complexity.
 
-The Sliding Window Log fixes the boundary problem by tracking the exact timestamp of every single request.
+## Choosing the key and scope
 
-**How it Works:**
-1.  Store every request's timestamp in a sorted list (e.g., a Redis Sorted Set).
-2.  When a new request arrives:
-    a. Remove all timestamps older than `now - windowSize`.
-    b. Count the remaining timestamps.
-    c. If the count is below the limit, allow the request and add its timestamp.
-    d. Otherwise, reject it.
+A **limiting key** identifies whose requests share a budget. Common scopes include:
 
-```
-Window size: 60 seconds
-Limit: 5 requests
+| Scope | Example | Considerations |
+| --- | --- | --- |
+| User or API key | 1,000 requests per hour per authenticated client | Usually fairer than IP-based limits for authenticated APIs |
+| IP address | Login attempts from an address | Shared networks can put many legitimate users behind one address; addresses can also change or be spoofed at untrusted proxy boundaries |
+| Endpoint or operation | 5 password-reset requests per hour | Useful for expensive or abuse-prone operations; define whether the limit is per user, IP, or both |
+| Tenant | Requests per customer account | Helps allocate shared capacity, but a single tenant can have many users or keys |
+| Global | Total requests or work across a service | Protects overall capacity, but does not ensure fairness among clients |
 
-Sorted Log at 12:01:30:
-  [12:00:45, 12:01:00, 12:01:10, 12:01:20, 12:01:25]
-  └── 5 entries in the last 60 seconds → REJECT next request
-```
+Limits can be layered, for example a global capacity guard, a per-user allowance, and a stricter limit on password resets. Define what counts as a request—including failed requests, retries, and weighted work—so clients and operators understand the policy. IP-based controls should account for trusted-proxy configuration; do not treat arbitrary forwarded-address headers as authoritative.
 
-**Pros:**
-*   Perfectly accurate. No boundary problem.
+## Responding to a limited request
 
-**Cons:**
-*   **Memory-intensive**: Stores every timestamp for every client. If a client makes 10,000 requests per minute, you store 10,000 timestamps per client.
+For HTTP APIs, `429 Too Many Requests` communicates that the client has exceeded a rate limit. Include a useful error message and, when known, a `Retry-After` header telling the client how long to wait. Rate-limit response headers are commonly used to report the policy, remaining allowance, or reset time, but exact header names and semantics depend on the API contract. Ensure reset timestamps and retry delays reflect the actual algorithm rather than implying a fixed reset when the policy is rolling.
 
----
+A client should respect `Retry-After`, retry only operations that are safe to retry, and use **exponential backoff** (increasing delays between attempts) with random jitter to avoid many clients retrying at once. Do not retry indefinitely; use a retry limit or overall deadline. A `429` is not necessarily a transient server error, so a client should not assume immediate retry will succeed.
 
-### Algorithm 4: Sliding Window Counter (Best of Both Worlds)
+## Practical design checklist
 
-The Sliding Window Counter is a hybrid approach that combines the low memory of Fixed Windows with the accuracy of Sliding Windows.
+1. Choose the protected resource and define the unit of work: request count, bytes, or a weighted operation cost.
+2. Select the key and scope, considering authenticated identity, shared IPs, tenants, and anonymous traffic.
+3. Choose an algorithm based on burst tolerance, precision, and state cost.
+4. Decide where enforcement lives and how instances share state; make check-and-consume atomic for the required scope.
+5. Define behavior on limiter timeouts, store failure, and regional partitions.
+6. Return clear retry guidance, and instrument allowed, rejected, delayed, and failed checks.
 
-**How it Works:**
-1.  Maintain counters for the **current window** and the **previous window**.
-2.  Calculate a weighted count based on how far into the current window we are.
-
-```
-Limit: 100 requests per minute
-
-Previous window [12:00 - 12:01]: 84 requests
-Current window  [12:01 - 12:02]: 36 requests (so far)
-
-Current time: 12:01:15 (25% into the current window)
-
-Estimated count = (previous * overlap%) + current
-                = (84 * 0.75) + 36
-                = 63 + 36
-                = 99   →  Under limit → ALLOW
-```
-
-The `overlap%` represents how much of the previous window is still relevant. At `12:01:15`, we are 15 seconds (25%) into the current window, meaning 75% of the previous window's traffic is still "within range."
-
-**Pros:**
-*   Low memory (only two counters per client).
-*   Smooths out the boundary problem effectively.
-
-**Cons:**
-*   An approximation — not perfectly accurate, but close enough for production use. This is the algorithm used by Cloudflare.
-
----
-
-## 4. Distributed Rate Limiting with Redis
-
-In a system with multiple application servers behind a load balancer, you **cannot** store rate-limit counters in local memory — each server would have its own counter, and a client could bypass the limit by hitting different servers.
-
-The solution is a **centralized, shared counter store** — typically **Redis** — that all servers read from and write to.
-
-<Mermaid chart='flowchart TD[nl]
-    Client["Client"] --> LB["Load Balancer"][nl]
-    LB --> App1["App Server 1"][nl]
-    LB --> App2["App Server 2"][nl]
-    App1 -->|"Check rate limit"| Redis["Redis (Shared Counter Store)"][nl]
-    App2 -->|"Check rate limit"| Redis' />
-
-### Atomic Operations with Lua Scripts
-
-A critical concern is **race conditions**. If two servers read the counter simultaneously, both see `count = 99` (under the limit of 100), and both increment it, the actual count becomes 101 — exceeding the limit.
-
-To prevent this, use a **Redis Lua script** that reads, checks, and increments the counter **atomically** (as a single, indivisible operation):
-
-```lua
--- Redis Lua script for a fixed-window rate limiter
-local key = KEYS[1]           -- e.g., "rate_limit:user_123:minute_42"
-local limit = tonumber(ARGV[1])  -- e.g., 100
-local ttl = tonumber(ARGV[2])    -- e.g., 60 (seconds)
-
-local current = tonumber(redis.call("GET", key) or "0")
-
-if current >= limit then
-    return 0  -- REJECTED
-end
-
--- Increment atomically
-redis.call("INCR", key)
-
--- Set TTL only if this is the first request in the window
-if current == 0 then
-    redis.call("EXPIRE", key, ttl)
-end
-
-return 1  -- ALLOWED
-```
-
-Because Redis executes Lua scripts atomically (single-threaded), there is no race condition — even with hundreds of application servers calling this script concurrently.
-
----
-
-## 5. Handling Rate-Limited Clients
-
-When a client exceeds its rate limit, the server should communicate clearly using standard HTTP headers:
-
-### Response Headers
-```http
-HTTP/1.1 429 Too Many Requests
-Retry-After: 30
-X-RateLimit-Limit: 100
-X-RateLimit-Remaining: 0
-X-RateLimit-Reset: 1718489400
-
-{
-    "error": "rate_limit_exceeded",
-    "message": "You have exceeded 100 requests per minute. Try again in 30 seconds."
-}
-```
-
-| Header | Meaning |
-| :--- | :--- |
-| `Retry-After` | Number of seconds the client should wait before retrying. |
-| `X-RateLimit-Limit` | The maximum number of requests allowed in the window. |
-| `X-RateLimit-Remaining` | How many requests the client has left in the current window. |
-| `X-RateLimit-Reset` | The Unix timestamp when the rate limit window resets. |
-
-### Client-Side Best Practice: Exponential Backoff
-
-Well-behaved clients should respect `429` responses and implement **exponential backoff** — retrying with increasing delays:
-
-```typescript
-async function fetchWithRetry(url: string, maxRetries = 5): Promise<Response> {
-    for (let attempt = 0; attempt < maxRetries; attempt++) {
-        const response = await fetch(url);
-
-        if (response.status !== 429) {
-            return response; // Success or non-retryable error
-        }
-
-        // Exponential backoff: 1s, 2s, 4s, 8s, 16s (with jitter)
-        const retryAfter = response.headers.get("Retry-After");
-        const delay = retryAfter
-            ? parseInt(retryAfter) * 1000
-            : Math.pow(2, attempt) * 1000 + Math.random() * 1000;
-
-        console.log(`Rate limited. Retrying in ${delay}ms...`);
-        await new Promise(resolve => setTimeout(resolve, delay));
-    }
-
-    throw new Error("Max retries exceeded");
-}
-```
-
----
-
-## 6. Rate Limiting Strategies by Scope
-
-Different rate limits can be applied at different scopes:
-
-| Scope | Example | Use Case |
-| :--- | :--- | :--- |
-| **Per User / API Key** | 1,000 requests per user per hour | Standard API rate limiting |
-| **Per IP Address** | 100 requests per IP per minute | Brute force protection for login pages |
-| **Per Endpoint** | 10 requests to `POST /api/payments` per minute | Protecting expensive operations |
-| **Global** | 50,000 requests per second (total) | System-wide circuit breaker |
-
-> [!IMPORTANT]
-> In production, you should apply **multiple layers** of rate limiting simultaneously. For example: a global limit of 50k req/s, per-user limit of 100 req/min, and a per-endpoint limit of 5 req/min on `POST /api/password-reset`.
-
----
-
-## 7. Algorithm Comparison Summary
-
-| Algorithm | Accuracy | Memory | Burst Handling | Complexity | Used By |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Token Bucket** | Good | Low | Yes (natural) | Medium | AWS, Stripe, NGINX |
-| **Fixed Window** | Poor (boundary) | Very Low | Poor | Simple | Basic implementations |
-| **Sliding Window Log** | Perfect | High | No | Medium | High-security systems |
-| **Sliding Window Counter** | Good | Low | No | Medium | Cloudflare |
-
-> [!TIP]
-> For system design interviews, **Token Bucket** is the safest default answer. It handles bursts gracefully, uses minimal memory, and is used by the majority of production API gateways. Mention the boundary problem of Fixed Windows to demonstrate depth.
+A token bucket is a useful starting point when bounded bursts are desirable, not an automatic answer for every workload. A fixed window may be enough for a coarse quota; a sliding log may be warranted for a strict rolling policy. State the assumptions and failure behavior as part of the design.

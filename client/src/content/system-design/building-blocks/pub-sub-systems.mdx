@@ -8,157 +8,88 @@ category: Building Blocks
 
 # Publish-Subscribe (Pub/Sub) Systems
 
-The **Publish-Subscribe pattern** is a messaging paradigm where **publishers** (producers) emit events to a named channel called a **topic**, and **subscribers** (consumers) receive those events without the publisher knowing who the subscribers are. This decoupling is what makes pub/sub the backbone of event-driven architectures.
+Publish-subscribe, usually shortened to **pub/sub**, is a way for one service to send a message to a named channel without knowing which services will receive it. The sender is a **publisher**; each interested receiver is a **subscriber**. A broker or messaging service routes and stores messages between them.
 
-While the Message Queues chapter covers the fundamentals of asynchronous messaging, this chapter goes deeper into pub/sub-specific concerns: fan-out semantics, ordering guarantees, backpressure, and the trade-offs between major pub/sub platforms.
+This separation lets teams add or change consumers without changing the publisher. The trade-off is that delivery becomes asynchronous: consumers can lag, fail, or see a message more than once, and publishers may not know immediately whether the work succeeded.
 
----
+## Topics, subscriptions, and fan-out
 
-## 1. Core Concepts
-
-### Topics, Publishers, and Subscribers
+A **topic** groups related messages, such as `order-events`. A **subscription** is a consumer's durable or configured interest in a topic. A useful distinction: each subscription generally gets its own copy of a message, while multiple workers attached to the *same* competing-consumer subscription share its work. Exact behavior depends on the product and configuration.
 
 <Mermaid chart='flowchart TD[nl]
-    P1["Publisher A"] -->|Publish| Topic["Topic: order-events"][nl]
-    P2["Publisher B"] -->|Publish| Topic[nl]
-    Topic --> S1["Subscription 1[br](Order Service)"][nl]
-    Topic --> S2["Subscription 2[br](Email Service)"][nl]
-    Topic --> S3["Subscription 3[br](Analytics Service)"]' />
+    P1["Order service"] -->|Publish OrderCreated| T["Topic: order-events"][nl]
+    T --> S1["Inventory subscription"][nl]
+    T --> S2["Email subscription"][nl]
+    T --> S3["Analytics subscription"][nl]
+    S1 --> W1["Inventory workers"][nl]
+    S2 --> W2["Email workers"]' />
 
-*   **Topic**: A named channel that categorizes events (e.g., `order-events`, `user-signups`, `payment-completed`). Think of it as a radio station broadcasting on a frequency.
-*   **Publisher**: Any service that produces events. Publishers send messages to a topic without knowing who (or how many) subscribers exist.
-*   **Subscription**: A named consumer entity bound to a topic. Each subscription receives its own independent copy of every message. If 3 subscriptions exist on a topic, each message is delivered 3 times (once to each subscription).
+For example, when an order is created, inventory, email, and analytics can each react independently. If the email subscription is temporarily behind, it need not prevent inventory from processing—assuming the broker isolates the subscriptions and has enough retention and capacity.
 
-### Fan-Out: The Key Differentiator
+| Pattern | How consumers share messages | Typical fit |
+| --- | --- | --- |
+| Work queue / competing consumers | Workers on one queue or subscription divide messages; usually one successful worker handles each message | Distribute a task among interchangeable workers |
+| Pub/sub fan-out | Separate subscriptions each receive the event | Notify multiple independent services |
 
-The critical difference between a **queue** and a **pub/sub topic** is **fan-out**:
+Pub/sub is useful when multiple systems need the same event, when producers and consumers should evolve independently, or when consumers need to process at different rates. A direct synchronous API call may be simpler when the caller needs an immediate answer or a coordinated response.
 
-| Model | Behavior | Analogy |
-| :--- | :--- | :--- |
-| **Queue** (Point-to-Point) | Each message is consumed by exactly **one** consumer. Once processed, the message is deleted. | A postal mailbox — each letter is read by one recipient. |
-| **Topic** (Pub/Sub) | Each message is delivered to **all** subscribers independently. Each subscriber gets its own copy. | A radio broadcast — every listener hears the same message. |
+## Push, pull, and delivery acknowledgements
 
-This means if you publish an `OrderCreated` event to a topic, the Inventory Service, Payment Service, and Email Service all receive it independently and process it at their own pace.
+With **push** delivery, the broker sends messages to a consumer endpoint. With **pull** delivery, a consumer asks the broker for messages, often in batches. Push can reduce polling overhead but requires endpoint capacity and flow control. Pull gives a worker direct control over fetch rate, but polling, batch size, and acknowledgement deadlines still need tuning. Systems may support both modes.
 
----
+A consumer often acknowledges a message after processing. If it crashes before acknowledgement, the broker may make the message available again. This leads to common delivery semantics:
 
-## 2. Delivery Models
+- **At-most-once:** a message is not retried after certain failures, so loss is possible but duplicates are avoided.
+- **At-least-once:** messages are retried until acknowledged or policy limits are reached; duplicates are possible.
+- **Effectively-once processing:** retries are safe because the application detects duplicates or commits its effects transactionally. “Exactly once” is not a blanket end-to-end property: a broker's guarantee may cover only a particular boundary, such as consuming and producing within that broker.
 
-### Push vs. Pull Delivery
+An **idempotent** operation has the same effect if performed repeatedly. Consumers can use a stable event ID and record processed IDs, or use an idempotent database update. The deduplication record and business effect must be coordinated where duplicate side effects would be harmful. Acknowledging before durable processing risks losing work; acknowledging afterward can lead to a retry if the process fails between commit and acknowledgement.
 
-| Model | How It Works | Pros | Cons |
-| :--- | :--- | :--- | :--- |
-| **Push** | The broker sends messages to subscribers as soon as they arrive. | Low latency. Subscribers don't need to poll. | If the subscriber is slow, the broker must buffer messages (backpressure problem). |
-| **Pull** | Subscribers poll the broker and fetch messages in batches when ready. | Subscriber controls its own throughput. Natural backpressure handling. | Higher latency. Requires tuning poll intervals. |
+## Ordering and partition keys
 
-*   **Google Cloud Pub/Sub** supports both push (HTTP webhook) and pull delivery.
-*   **Apache Kafka** is exclusively pull-based — consumers fetch messages from partitions at their own offset.
-*   **AWS SNS** is push-based — it pushes messages to HTTP endpoints, SQS queues, or Lambda functions.
+Ordering is usually scoped, not global. A broker may preserve order within a partition, message group, or ordering key, while messages in different groups proceed concurrently. Retries, parallel workers, and redelivery can also affect the order in which application effects become visible.
 
-### At-Least-Once vs. Exactly-Once
+For example, `UserUpdated(u123)` followed by `UserDeleted(u123)` should usually share a key such as `user_id=u123`. This routes the events through the same ordered lane in systems that support keyed ordering. Events for different users can use different lanes and be processed concurrently. A hot key can limit throughput because its events must remain serialized.
 
-| Guarantee | Behavior | Trade-off |
-| :--- | :--- | :--- |
-| **At-Least-Once** | Messages are guaranteed to be delivered, but may be delivered more than once. | The subscriber must be **idempotent** — processing the same message twice should have no side effects. |
-| **Exactly-Once** | Each message is processed exactly once. | Requires transactional coordination between the broker and the subscriber's database. Significantly more complex and slower. |
+Choose the narrowest ordering scope that matches a real business invariant. Global ordering is expensive and often unnecessary. When strict sequencing matters, include a sequence number or version and have consumers detect gaps or stale events; confirm the selected broker's ordering and retry semantics before relying on them.
 
-> [!IMPORTANT]
-> Most production pub/sub systems default to **at-least-once** delivery. Design your consumers to be idempotent using idempotency keys (see the API Design chapter).
+## Backlogs, retries, and dead-letter handling
 
----
+**Backpressure** is the effect of work arriving faster than it can be processed. If publishers produce 10,000 messages per second and consumers complete 2,000 per second, the backlog grows by about 8,000 messages per second while those rates hold. A backlog consumes storage, increases processing delay, and may eventually exceed retention or quota limits.
 
-## 3. Message Ordering
+Ways to respond include scaling workers, improving processing efficiency, batching where safe, limiting outstanding unacknowledged messages, and slowing or rejecting producers when the system is saturated. Adding workers helps only if there is spare capacity downstream and enough parallelism; in a partitioned stream, the number of partitions can cap useful consumer parallelism. Monitor backlog size and age, processing and retry rates, and downstream saturation—not just broker throughput.
 
-### Why Ordering Is Hard
-
-In a distributed pub/sub system, messages may be processed by multiple broker nodes in parallel. This means messages published in order `A → B → C` might arrive at a subscriber as `B → A → C`.
-
-### How Systems Handle Ordering
-
-| System | Ordering Guarantee |
-| :--- | :--- |
-| **Apache Kafka** | Ordered **within a partition**. Messages with the same partition key (e.g., `user_id`) are always delivered in order. Messages across different partitions have no ordering guarantee. |
-| **Google Cloud Pub/Sub** | Ordered within an **ordering key** (similar concept to Kafka partition keys). Messages with the same ordering key are delivered in sequence. |
-| **AWS SNS + SQS** | SNS Standard has no ordering. **SNS FIFO + SQS FIFO** provide ordering within a message group ID. |
-| **RabbitMQ** | Ordered within a single queue when consumed by a single consumer. No global ordering across multiple queues. |
-
-### Partition Key Strategy
-
-To maintain order for related events, use a consistent **partition key**:
-
-```
-Event: UserUpdated  → Partition key: user_id = "u123"
-Event: UserDeleted  → Partition key: user_id = "u123"
-
-Both events go to the same partition → Delivered in order.
-```
-
-If two events use different partition keys, they may land on different partitions and arrive out of order — but that's fine because they are about different entities.
-
----
-
-## 4. Backpressure and Dead Letter Topics
-
-### Backpressure
-
-When a subscriber processes messages slower than the publisher produces them, a backlog of unprocessed messages accumulates. This is called **backpressure**.
-
-```
-Publisher rate:   10,000 messages/sec
-Subscriber rate:   2,000 messages/sec
-
-Backlog growth:    8,000 messages/sec accumulating in the broker
-```
-
-**Mitigation Strategies:**
-1.  **Scale consumers horizontally**: Add more subscriber instances. In Kafka, add more consumers to the consumer group (up to the number of partitions).
-2.  **Increase batch size**: Pull-based consumers can fetch larger batches to amortize overhead.
-3.  **Apply flow control**: Some brokers (Google Pub/Sub) allow subscribers to configure a maximum number of outstanding (unacknowledged) messages.
-4.  **Set retention limits**: Configure the broker to drop messages older than a threshold (e.g., 7 days) to prevent unbounded disk growth.
-
-### Dead Letter Topics (DLT)
-
-When a message repeatedly fails processing (e.g., malformed data), it should be moved to a **Dead Letter Topic** after a configured number of retries.
+A **dead-letter topic or queue** receives messages that exceed a retry policy or cannot be processed. This keeps poison messages (messages that repeatedly fail) from retrying forever, but it does not fix them automatically. Preserve enough context to diagnose the failure, alert on dead-letter growth, and provide a controlled way to repair and replay messages. Retention limits should match recovery needs: expiring old messages prevents unbounded storage, but may discard work that has not yet been processed.
 
 <Mermaid chart='flowchart LR[nl]
-    Topic["Main Topic"] --> Sub["Subscriber"][nl]
-    Sub -->|"Processing fails (5 retries)"| DLT["Dead Letter Topic"][nl]
-    DLT --> Dashboard["Ops Dashboard / Alerting"]' />
+    T["Main topic"] --> S["Consumer"][nl]
+    S -->|"Success: acknowledge"| D["Continue processing"][nl]
+    S -->|"Retry limit reached"| DL["Dead-letter topic"][nl]
+    DL --> O["Investigate, repair, and replay"]' />
 
-This prevents a single bad message from blocking the entire subscription.
+## Choosing a pub/sub technology
 
----
+Products differ in storage model, operational burden, replay, routing, ordering scope, and integration—not just headline throughput. Compare the documented limits and guarantees for the chosen service tier and configuration.
 
-## 5. Pub/Sub Platform Comparison
+| Technology | General model | Consider when |
+| --- | --- | --- |
+| Apache Kafka | Replicated, partitioned event log; consumers track offsets and can reread retained records | You need a retained event stream, replay, partitioned throughput, or an ecosystem for stream processing—and can operate the cluster or use a managed offering |
+| Google Cloud Pub/Sub | Managed messaging with push and pull subscription options | You want managed cloud messaging and integrations; check acknowledgement, ordering, retention, and retry configuration for your use case |
+| AWS SNS with SQS | SNS distributes notifications to endpoints or queues; SQS queues buffer work for consumers | You are building AWS-integrated fan-out and want queues to isolate downstream consumers; FIFO capabilities have different limits and semantics from standard queues |
+| RabbitMQ | Broker with queues, acknowledgements, and flexible exchanges/routing | You need broker-side routing patterns and queue-based delivery; persistence, ordering, and scaling depend on topology and configuration |
 
-| Feature | Apache Kafka | Google Cloud Pub/Sub | AWS SNS + SQS | RabbitMQ |
-| :--- | :--- | :--- | :--- | :--- |
-| **Model** | Log-based streaming | Managed pub/sub | Push notification + queue | Traditional message broker |
-| **Delivery** | Pull | Push or Pull | Push (SNS) + Pull (SQS) | Push |
-| **Ordering** | Per partition | Per ordering key | FIFO mode only | Per queue |
-| **Retention** | Configurable (days/weeks) | 31 days max | 14 days (SQS) | Until consumed |
-| **Replay** | Yes (reset offset) | Yes (seek to timestamp) | No (once consumed, deleted) | No |
-| **Throughput** | Millions msg/sec | Millions msg/sec | Hundreds of thousands | Tens of thousands |
-| **Best For** | Event streaming, data pipelines | Cloud-native event-driven apps | AWS-native pub/sub | Complex routing, low latency |
+No option guarantees a fixed throughput or latency in every deployment. Capacity depends on payload size, partitioning, replication, consumer work, quotas, network, and service configuration. Kafka commonly retains records for a configured period or size and permits rereading within retention. Queue-oriented systems often remove or expire successfully handled messages, though features and retention vary. Validate replay, ordering, maximum message size, regional behavior, cost, and failure recovery against current product documentation before committing to an architecture.
 
-> [!TIP]
-> In a system design interview, use **Kafka** when you need event replay, high throughput, or stream processing. Use **managed pub/sub** (Google Pub/Sub or SNS+SQS) when you want serverless simplicity without managing broker infrastructure.
+A practical starting point: choose a managed service when reducing broker operations is important and its limits fit; choose a log-based stream when retained history and independent replay are central. Then test realistic load and failures rather than choosing from a throughput headline.
 
----
+## Message content: notification or state transfer?
 
-## 6. Common Pub/Sub Patterns
+An **event notification** carries a fact and a reference, for example `{ "event": "OrderCreated", "orderId": "123" }`. Consumers fetch additional details from the source when needed. Small events are easy to distribute, but the source must remain available and its API must provide the needed historical view.
 
-### Event Notification
-The publisher emits a lightweight event (e.g., `{ "event": "OrderCreated", "orderId": "123" }`). Subscribers receive the notification and fetch full details from the source service via API if needed.
+An **event-carried state transfer** includes enough data for consumers to act without calling the source. This reduces dependencies and makes consumers more independent, but messages are larger and replicated data can become stale. Define the schema, compatibility rules, and sensitive-data handling deliberately; avoid including fields consumers do not need.
 
-*   **Pros**: Small message payloads. Publisher doesn't need to include all data.
-*   **Cons**: Subscribers make additional network calls to fetch details.
+## Pub/sub and event sourcing
 
-### Event-Carried State Transfer
-The publisher includes the **full state** of the entity in the event (e.g., the complete order object with items, prices, shipping address). Subscribers don't need to call back to the source.
+**Event sourcing** stores changes as an append-only sequence of events from which current state can be rebuilt. Pub/sub can distribute those events to other services or read models, but publishing an event does not itself make a system event-sourced. In event-sourced systems, ensure committed events are reliably published—for example, with an outbox or broker-integrated transaction—and make projection consumers able to resume or rebuild from a known position.
 
-*   **Pros**: Subscribers are fully self-contained. No additional API calls.
-*   **Cons**: Larger messages. Risk of data staleness if the entity changes between publish and consume.
-
-### Event Sourcing with Pub/Sub
-Combine event sourcing (storing every state change as an event) with pub/sub to broadcast domain events to other services. The event store becomes the source of truth, and pub/sub distributes events to projections, read models, and downstream services.
+Pub/sub is a useful integration building block, not a substitute for deciding who owns the source of truth, how events evolve, and how failures are recovered. Start with the required delivery, ordering, retention, and replay semantics; then select the simplest broker and consumer design that meets them.

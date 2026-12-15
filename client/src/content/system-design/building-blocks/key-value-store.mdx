@@ -8,159 +8,78 @@ category: Building Blocks
 
 # Key-Value Stores
 
-A **Key-Value Store** is a non-relational database that stores data as a collection of key-value pairs. Keys are unique strings or hashes, and values can be simple types (strings, integers) or complex blobs (JSON, serialized objects). Key-value stores provide sub-millisecond, constant-time $O(1)$ lookups and high write throughput, serving as a critical building block for distributed systems.
+A **key-value store** saves values under unique keys, much like a dictionary: a client asks for a value by supplying its key. A value may be a string, a number, a document, or opaque bytes. Some stores expose only operations such as `GET`, `PUT`, and `DELETE`; others add transactions, indexes, or richer queries.
 
----
+This simple access pattern can make lookups efficient, but it does not guarantee constant-time performance. Latency depends on indexes, storage media, data size, network hops, and load. Key-value stores are a good fit when an application knows the key it needs—such as a user session, shopping cart, or cache entry—and does not need arbitrary queries over the value.
 
-## 1. High-Level Distributed Architecture
+## How a distributed store routes and stores a key
 
-To scale a key-value store beyond a single machine, we partition keys across a ring of coordinator nodes using consistent hashing, replicating each key to multiple physical nodes for high availability.
+A distributed store divides its key space among machines, a process called **partitioning** or **sharding**. A client may contact a coordinator, which determines where a key belongs and sends the operation to its responsible replicas. A **replica** is another copy of the data, kept to improve availability and durability.
 
-<Mermaid chart='flowchart TD[nl]
-    Client["Client Application"] -->|PUT / GET| Coordinator["Coordinator Node (Routing)"][nl]
-    Coordinator -->|Consistent Hashing| NodeA["Node A (Replica 1 - Leader)"][nl]
-    Coordinator -->|Replication Factor = 3| NodeB["Node B (Replica 2 - Follower)"][nl]
-    Coordinator -->|Replication Factor = 3| NodeC["Node C (Replica 3 - Follower)"][nl]
-[nl]
-    subgraph StorageEngine["Storage Engine (Inside each Node)"][nl]
-        Memtable["MemTable (In-Memory)"] -->|Flush| SSTable["SSTables (Disk)"][nl]
-        WAL["Write-Ahead Log (Disk)"][nl]
-    end[nl]
-    NodeA --- StorageEngine' />
+<Mermaid chart="flowchart TD[nl] Client[Client] --> Coordinator[Coordinator routes by key][nl] Coordinator --> A[Partition owner / replica A][nl] Coordinator --> B[Replica B][nl] Coordinator --> C[Replica C]" />
 
----
+The exact layout varies. Some systems use a leader for each partition; others accept writes at multiple replicas. A replica count alone does not define consistency or availability: the write and read protocols, failure detection, and recovery behavior matter too.
 
-## 2. Under the Hood: The LSM-Tree Storage Engine
+## LSM trees: trading write work for read and background work
 
-Key-value stores optimized for high write performance (like Cassandra or RocksDB) use a **Log-Structured Merge-Tree (LSM-Tree)** engine instead of modifying files in place.
+Many write-heavy key-value stores use a **Log-Structured Merge-Tree (LSM tree)**. Rather than repeatedly editing a large on-disk structure in place, the store records changes sequentially and organizes them into immutable sorted files.
 
-<Mermaid chart='flowchart TD[nl]
-    Request["1. Write Request (PUT)"] --> WAL["2. Append to Write-Ahead Log (WAL)"][nl]
-    Request --> Memtable["3. Insert into Memtable (In-Memory Sorted Tree)"][nl]
-[nl]
-    subgraph DiskStorage["Disk Storage"][nl]
-        SST1["SSTable Level 0 (Unmerged, Sorted)"][nl]
-        SST2["SSTable Level 1 (Merged, Compacted)"][nl]
-        Bloom["Bloom Filter (In Memory)"][nl]
-    end[nl]
-[nl]
-    Memtable -->|Flush when full| SST1[nl]
-    SST1 -->|Compaction| SST2[nl]
-[nl]
-    ReadRequest["Read Request (GET)"] --> Bloom[nl]
-    Bloom -->|If exists| Memtable[nl]
-    Bloom -->|If not in Memtable| SST1' />
+<Mermaid chart="flowchart TD[nl] Write[Write] --> WAL[Append to write-ahead log][nl] Write --> Memtable[Update in-memory sorted table][nl] Memtable -->|When full| SST[Flush sorted file (SSTable)][nl] SST -->|Background compaction| NewSST[Merge files and discard obsolete versions][nl] Read[Read key] --> Check[Check memory and relevant files]" />
 
-### The Write Path (Blazing Fast)
-1.  **Write-Ahead Log (WAL)**: The write is appended to a sequential log on disk. If the server crashes, this log is replayed to recover lost memory data.
-2.  **MemTable**: The data is written to an in-memory sorted data structure (typically a Red-Black Tree or Skip List).
-3.  **Flush**: When the MemTable reaches a threshold (e.g., 64MB), it is flushed to disk as an immutable **SSTable** (Sorted String Table).
+A **write-ahead log (WAL)** is a durable record of changes used to recover after a crash. The store typically appends a write to the WAL and updates an in-memory sorted structure, or **memtable**. When the memtable fills, it is written as a sorted string table (**SSTable**). Existing SSTables are immutable; **compaction** merges them, removes obsolete versions, and reclaims space.
 
-### The Read Path (Optimized)
-1.  Check the **MemTable**. If the key is there, return it.
-2.  If not, check the **Bloom Filter** (an in-memory, space-efficient probabilistic data structure that can tell if a key is *definitely not* in the SSTables).
-3.  If the Bloom filter indicates the key might exist, scan the **SSTables** from newest to oldest.
+This design can make writes efficient, especially for batches of changes, but it does not make every write free or equally fast: WAL durability settings, synchronization, contention, and compaction all affect latency. Compaction consumes disk bandwidth and can cause temporary latency spikes or write amplification (more bytes written to disk than the application supplied).
 
----
+For a read, the engine checks recent in-memory data and relevant SSTables, generally considering newer versions before older ones. A **Bloom filter** can quickly say a key is definitely absent from a particular file, but a positive result only means the key might be there; the file still has to be checked. Many files, tombstones (markers for deleted keys), or poorly tuned compaction can make reads more expensive.
 
-## 3. Distributed Partitioning & Consistent Hashing
+## Partitioning keys with consistent hashing
 
-Consistent hashing maps keys to nodes on a circular hash space (the "Hash Ring"), preventing massive data migration when nodes are added or removed.
+A partitioning scheme must map each key to the machines responsible for it. **Consistent hashing** hashes both keys and node positions into a circular space. A key is assigned to the next node position around the ring. When membership changes, typically only some key assignments need to move, rather than repartitioning every key.
 
-<Mermaid chart='flowchart TD[nl]
-    subgraph HashRing["Consistent Hashing Ring"][nl]
-        N1["Node A (Token: 120)"] --- N2["Node B (Token: 240)"][nl]
-        N2 --- N3["Node C (Token: 360)"][nl]
-        N3 --- N1[nl]
-    end[nl]
-[nl]
-    Key1["Key: user_123 (Hash: 150)"] -->|Routes clockwise| N2[nl]
-    Key2["Key: user_456 (Hash: 300)"] -->|Routes clockwise| N3' />
+<Mermaid chart="flowchart LR[nl] subgraph Ring[Hash ring][nl] A[Node A] --> B[Node B] --> C[Node C] --> A[nl] end[nl] K[Key hashes between A and B] --> B" />
 
-*   **Virtual Nodes (Vnodes)**: Instead of mapping a physical server to a single token on the ring, each server is assigned multiple tokens (e.g., 256 virtual nodes). This ensures that if Node A has double the hardware capacity of Node B, Node A can be assigned twice as many virtual nodes, balancing the database load proportionally.
+Real systems often use **virtual nodes**: one physical machine owns multiple positions on the ring. More positions can smooth uneven distribution, and more can be assigned to larger machines. This is not an automatic guarantee of balanced load—hot keys, uneven key sizes, and operational constraints can still create hotspots. Moving partitions also costs network and disk resources, so rebalancing should be planned and throttled.
 
----
+## Replication and read/write quorums
 
-## 4. Tunable Consistency (Dynamo-style)
+A common replicated design has `N` copies of each key. A write may wait for acknowledgements from `W` replicas, and a read may consult `R` replicas. These are called **write quorum** and **read quorum** settings. For example, with `N = 3`, `W = 2` and `R = 2` means each operation waits for two replica responses.
 
-In distributed key-value stores, you can tune consistency on a per-request basis by configuring three variables:
+If reads and writes use the same replica set and version rules, `W + R > N` ensures that their replica sets overlap. Overlap alone does **not** guarantee that the read returns the latest successful write. That depends on assumptions and protocol details, including concurrent writes, how versions are ordered or merged, whether reads reconcile responses, and which acknowledgements count as committed. Some systems offer tunable consistency; others use consensus or a leader-based protocol. Quorum settings should be understood in the context of the particular store.
 
-*   **$N$**: Replication Factor (number of nodes storing a copy of the data).
-*   **$W$**: Write Quorum (number of replica nodes that must acknowledge a write before it is marked successful).
-*   **$R$**: Read Quorum (number of replica nodes that must respond to a read query before returning the result to the client).
+| Example (`N = 3`) | `W` | `R` | Useful intuition | Important caveat |
+| :--- | ---: | ---: | :--- | :--- |
+| Balanced | 2 | 2 | Read and write sets overlap | Not by itself a linearizability guarantee |
+| Write-leaning | 1 | 3 | A write can finish after one acknowledgement | Reads contact all replicas; stale or conflicting versions still need handling |
+| Read-leaning | 3 | 1 | A read can finish after one response | A one-replica read may be stale; writes wait for all configured acknowledgements |
 
-```text
-W + R > N  ──► Strong Consistency (Guarantees reading the latest write)
-W + R <= N ──► Eventual Consistency (Fast, but read may return stale data)
-```
+Quorum choices are availability/latency tradeoffs. If enough replicas are unavailable, an operation may time out or be rejected rather than return a result. A timeout also does not necessarily mean a write failed: some replicas may have applied it even if the client did not receive confirmation.
 
-### Common Quorum Configurations (where $N = 3$)
+## Concurrent updates and conflict resolution
 
-| Configuration | $W$ | $R$ | Characteristics | Use Case |
-| :--- | :--- | :--- | :--- | :--- |
-| **Balanced Quorum** | $2$ | $2$ | Strong consistency. Decent read/write speed. Can tolerate $1$ node failure. | Default transactional system. |
-| **Write-Optimized** | $1$ | $3$ | Extremely fast writes. Slow reads (must query all nodes). | IoT metrics logging. |
-| **Read-Optimized** | $3$ | $1$ | Extremely fast reads. Slow writes (must wait for all replicas). | Product Catalog caching. |
+During a network partition, different replicas may accept updates to the same key before they can exchange information. These writes are **concurrent** if neither update happened after observing the other. A store needs a rule to reconcile them: it might reject some writes, select a version, merge values, or return multiple versions for application-level resolution.
 
----
+A **vector clock** is one way to track causal history. It associates a version with counters for the writers that have contributed. If one version's counters are at least as high as another's in every position and higher in at least one, it descends from the other; otherwise, the versions may be concurrent. For example, `(A:2, B:1)` descends from `(A:1, B:1)`, while `(A:2, B:1)` and `(A:1, B:2)` are incomparable and may represent conflicting updates.
 
-## 5. Conflict Resolution: Vector Clocks
+Vector clocks can help detect concurrency, but they do not decide how to merge business data. An application might combine two shopping-cart item sets, while a bank balance generally needs a stronger coordination and transaction model than “pick the later version.” Modern systems may use other versioning mechanisms, and implementations can limit or replace clock history.
 
-In a masterless system (e.g., Cassandra or DynamoDB), network partitions can result in concurrent writes to different replicas, creating conflicts.
+## Repairing replica differences
 
-To track causality and detect concurrent updates, distributed stores use **Vector Clocks**. A vector clock is a list of `[node, counter]` pairs associated with a record.
+Replicas can diverge after temporary failures or missed updates. **Anti-entropy** is the process of comparing replicas and repairing differences. A **Merkle tree** summarizes data using hashes: leaves represent subsets of records, and each parent hashes its children. Replicas compare summaries and descend into branches that differ, narrowing the data that needs comparison instead of transferring every record.
 
-<Mermaid chart='flowchart TD[nl]
-    Step1["1. Client writes record on Node A[br]Clock: (A: 1)"] --> Step2["2. Client updates record on Node A[br]Clock: (A: 2)"][nl]
-    Step2 --> Step3a["3a. Network partition: Client writes to Node B[br]Clock: (A: 2, B: 1)"][nl]
-    Step2 --> Step3b["3b. Network partition: Client writes to Node C[br]Clock: (A: 2, C: 1)"][nl]
-    Step3a --> Step4["4. Replicas merge. Clock (A: 2, B: 1) and (A: 2, C: 1) are concurrent.[br]Conflict detected! App must resolve."][nl]
-    Step3b --> Step4' />
+A matching root hash is evidence that the compared ranges match, assuming the same range definition and hash scheme. A mismatch identifies a difference, not its cause; the store still needs to compare records and apply its conflict rules. Repair can consume bandwidth and storage I/O, so large repairs may need rate limits.
 
-*   **Causally Dependent**: If Clock 1 has all counters greater than or equal to Clock 2 (e.g., `[A: 2, B: 1]` vs. `[A: 1, B: 1]`), Clock 1 is newer and overwrites Clock 2.
-*   **Concurrent (Conflict)**: If one clock has a higher counter on Node A but a lower counter on Node B (e.g., `[A: 2, B: 1]` vs. `[A: 1, B: 2]`), a conflict has occurred. The system returns both versions to the application client to resolve (e.g., merging shopping cart items).
+**Gossip** is a membership and state-sharing technique in which nodes periodically exchange information with a few peers. Repeated exchanges can spread updates through a cluster without requiring one central node to contact every machine. Gossip is eventually disseminated, not instantaneous: stale membership views, unreachable peers, and failure-detection mistakes must be expected and handled.
 
----
+## Memory limits and eviction
 
-## 6. Anti-Entropy & Node Synchronization
+Some key-value stores are used as in-memory caches. When memory is full, an **eviction policy** decides which entries may be removed. Eviction is safe only when the application can tolerate a cache miss or has another durable source of truth; it is not a substitute for database backup or replication.
 
-Distributed nodes must detect when data drifts between replicas (due to temporary network drops) without scanning the entire database.
+| Policy | What it removes | Typical consideration |
+| :--- | :--- | :--- |
+| LRU (least recently used) | Entries not accessed for the longest time | Useful when recent access predicts future access; exact tracking has overhead |
+| LFU (least frequently used) | Entries with low observed access frequency | Can retain popular items, but old popularity may linger |
+| FIFO (first in, first out) | Oldest inserted entries | Simple, but ignores whether an entry is still popular |
+| TTL-based | Entries whose time-to-live has expired; some systems also evict entries nearest expiration under pressure | Expiration semantics and cleanup timing vary by implementation |
+| No eviction | No entries; new writes may be rejected at capacity | Appropriate when silent removal is unacceptable, but callers must handle write failures |
 
-### Gossip Protocol
-Nodes continuously exchange cluster state metadata (e.g., node health, token ring membership, vector clocks) by periodically pinging a few random nodes. This decentralizes membership management and ensures that membership updates propagate exponentially across the cluster.
-
-### Merkle Trees
-To resolve differences between two replica databases, nodes compare **Merkle Trees** (cryptographic hash trees).
-
-<Mermaid chart='flowchart TD[nl]
-    RootHash["Root Hash: h(A+B)"][nl]
-    HashA["Node Hash A: h(val1+val2)"][nl]
-    HashB["Node Hash B: h(val3+val4)"][nl]
-    Leaf1["Leaf 1: h(val1)"][nl]
-    Leaf2["Leaf 2: h(val2)"][nl]
-    Leaf3["Leaf 3: h(val3)"][nl]
-    Leaf4["Leaf 4: h(val4)"][nl]
-[nl]
-    RootHash --- HashA[nl]
-    RootHash --- HashB[nl]
-    HashA --- Leaf1[nl]
-    HashA --- Leaf2[nl]
-    HashB --- Leaf3[nl]
-    HashB --- Leaf4' />
-
-*   Nodes compare the **Root Hash**. If it matches, the databases are identical.
-*   If the root hash differs, they compare the children. They traverse down the tree to isolate the exact leaf keys that differ, only replicating the modified records over the network.
-
----
-
-## 7. Memory Management & Eviction Policies
-
-When acting as a cache (like Redis), the data size may exceed physical RAM, requiring an **Eviction Policy** to purge older data:
-
-| Policy | Full Name | Mechanism | Best For |
-| :--- | :--- | :--- | :--- |
-| **LRU** | Least Recently Used | Evicts the key that has not been accessed for the longest time. | General-purpose caching. |
-| **LFU** | Least Frequently Used | Evicts the key with the lowest access count. | Retaining "hot" items (e.g., homepage banners). |
-| **FIFO** | First In, First Out | Evicts the oldest key in the store, regardless of access patterns. | Time-series stream buffers. |
-| **Volatile-TTL** | Volatile Time-To-Live | Evicts keys with the shortest remaining TTL first. | Temporary session tokens. |
-| **No-Eviction** | No Eviction | Rejects new writes with an error once memory is full. | Critical database stores where loss is unacceptable. |
+Before choosing a store, ask what operations the application needs, how it defines a successful write, what happens during partitions, how data is recovered, and whether memory pressure or hotspots are acceptable. The answers—not the “key-value” label alone—determine whether a particular system is a good fit.
