@@ -1,182 +1,112 @@
 ---
 title: DNS (Domain Name System)
 section: System Design
-description: The internet's address book. Deep dive into hierarchical resolution, Anycast routing, caching tiers, security (DNSSEC, DoH/DoT), and load balancing.
+description: How DNS resolves names, delegates authority, caches answers, and supports routing, resilience, and security.
 order: 1
 category: Building Blocks
 ---
 
 # Domain Name System (DNS)
-> Do watch the [DNS Simulation](/docs/system-design/dns/simulation/) after reading this section for an intuitive understanding.
 
-DNS is the phonebook of the internet. It translates human-readable domain names (like `www.example.com`) into IP addresses (like `93.184.216.34`) that computers use to route packets across the globe. Without DNS, we would have to memorize 32-bit IPv4 addresses or 128-bit IPv6 hex strings for every website we visit.
+> For an interactive walkthrough, see the [DNS Simulation](/docs/system-design/dns/simulation/).
 
----
+DNS (Domain Name System) is the distributed naming system that helps computers find network endpoints. A browser can ask for `www.example.com`; DNS may return an IP address such as `93.184.216.34`. The browser then connects to that address. DNS resolution is not the connection itself, and the returned address is not necessarily a single application server: it may identify a proxy, load balancer, or anycast service.
 
-## 1. The Hierarchical DNS Architecture
+## How DNS delegates names
 
-DNS is not a single database; it is a globally distributed, hierarchical database. This structure prevents single points of failure and allows delegation of authority.
+DNS is a hierarchy of independently operated zones rather than one global database. A zone is an administrative part of the name space. Delegation lets one operator point another operator's servers to the zone that contains the relevant records.
 
-<Mermaid chart='flowchart TD[nl]
-    Root[". (Root Server)"] --> TLD[".com / .org / .net (TLD Server)"][nl]
-    TLD --> Auth["example.com (Authoritative Server)"][nl]
-    Auth --> Sub["api.example.com (Subdomain / Record)"]' />
+<Mermaid chart="flowchart TD[nl]
+    Root[\"Root zone .\"] -->|refers to| TLD[\".com zone\"][nl]
+    TLD -->|refers to| Domain[\"example.com zone\"][nl]
+    Domain -->|contains records for| Host[\"www.example.com\"]" />
 
-### The Key Actors in DNS Resolution
+The main participants are:
 
-1.  **DNS Resolver (Recursive Resolver)**: Typically operated by your ISP, Google (`8.8.8.8`), or Cloudflare (`1.1.1.1`). It acts as a middleman, fetching the IP address on behalf of the client by querying the hierarchical servers.
-2.  **Root Name Server**: The first stop in the hierarchy. It doesn't know the IP of the domain, but it knows where to find the **TLD (Top-Level Domain)** server for extensions like `.com`, `.org`, or `.io`. There are 13 logical root servers globally (named `a.root-servers.net` to `m.root-servers.net`), distributed across hundreds of physical locations using Anycast routing.
-3.  **TLD Name Server**: Handles top-level domains. For example, a request for `example.com` queries the `.com` TLD server, which returns the address of the domain's **Authoritative** name server.
-4.  **Authoritative Name Server**: The final source of truth. It contains the actual DNS records mapping the domain name to the server's IP address.
+- **Stub resolver:** The small client component in an operating system or application that sends a lookup to a configured recursive resolver.
+- **Recursive resolver:** A service (often run by an ISP, enterprise, or public DNS provider) that finds an answer for the client and caches it. It may already have a usable cached answer, so it does not always query every level.
+- **Root and top-level domain (TLD) name servers:** Root servers direct resolvers toward the relevant TLD, such as `.com`; TLD servers direct them toward the domain's authoritative servers. They generally provide referrals, not the final host address.
+- **Authoritative name server:** The server that answers from the records configured for a zone. It is authoritative for those records, though a name may be delegated to a different zone.
 
----
+There are 13 named logical root-server identities, operated through many instances around the world; they are not 13 individual machines. Anycast routing helps distribute queries to those instances.
 
-## 2. Step-by-Step DNS Resolution Flow
+## A typical lookup
 
-When you type `https://example.com` into your browser, a multi-step resolution process begins:
+For `www.example.com`, the browser or operating system first checks available local sources and caches. If no answer is available, its stub resolver asks a recursive resolver. The resolver checks its cache; on a miss, it follows referrals from root to `.com` to the authoritative zone, then returns the requested record and caches it according to its time-to-live (TTL).
 
 <Mermaid chart="sequenceDiagram[nl]
-    autonumber[nl]
-    actor Client as User Browser[nl]
-    participant Rec as Recursive Resolver[nl]
-    participant Root as Root Server (.)[nl]
-    participant TLD as TLD Server (.com)[nl]
-    participant Auth as Authoritative Server (NS)[nl]
-[nl]
-    Client->>Rec: Resolve example.com[nl]
-    Note over Rec: Check Local Cache[nl]
-    Rec->>Root: Where is example.com?[nl]
-    Root-->>Rec: Refer to .com TLD Server[nl]
-    Rec->>TLD: Where is example.com?[nl]
-    TLD-->>Rec: Refer to ns1.example.com (Authoritative)[nl]
-    Rec->>Auth: Give me IP of example.com[nl]
-    Auth-->>Rec: A Record: 93.184.216.34 (TTL: 3600s)[nl]
-    Rec-->>Client: 93.184.216.34" />
+    participant C as Client[nl]
+    participant R as Recursive resolver[nl]
+    participant Root as Root servers[nl]
+    participant TLD as .com servers[nl]
+    participant A as Authoritative server[nl]
+    C->>R: Resolve www.example.com[nl]
+    Note over R: Cache miss in this example[nl]
+    R->>Root: Find .com servers[nl]
+    Root-->>R: Referral to .com[nl]
+    R->>TLD: Find example.com servers[nl]
+    TLD-->>R: Referral to authoritative servers[nl]
+    R->>A: Query www.example.com A/AAAA[nl]
+    A-->>R: Record and remaining TTL[nl]
+    R-->>C: Answer[nl]
+    C->>C: Connect to returned endpoint" />
 
-1.  **Local Checks**: The browser first checks its internal cache, followed by the Operating System's local cache (e.g., `/etc/hosts`).
-2.  **Resolver Query**: If not found locally, the OS queries the configured **Recursive Resolver**.
-3.  **Root Query**: The Resolver queries the **Root Server**. The Root Server redirects the Resolver to the `.com` TLD server.
-4.  **TLD Query**: The Resolver queries the `.com` TLD server. The TLD server redirects the Resolver to the **Authoritative Server** (`ns1.example.com`).
-5.  **Authoritative Query**: The Resolver queries the Authoritative Server, which returns the IP address (`93.184.216.34`) and a Time-To-Live (TTL).
-6.  **Response & Cache**: The Resolver caches the IP address for the duration of the TTL and returns it to the browser. The browser then establishes a TCP connection to the server.
+The path is illustrative: caches at the client, recursive resolver, or intermediary can shorten it. The resolver may also return an error, such as `NXDOMAIN` (the queried name does not exist), or a cached negative answer. DNS usually uses UDP for ordinary queries, with TCP also used when needed; encrypted transports such as DoH and DoT wrap DNS in HTTPS or TLS.
 
----
+## Records you will encounter
 
-## 3. DNS Record Types
+A DNS record associates a name with data. These common types serve different purposes:
 
-The authoritative database stores DNS records in specific formats:
+| Type | What it provides | Example use |
+| --- | --- | --- |
+| **A / AAAA** | IPv4 / IPv6 address | `www.example.com` resolves to an address |
+| **CNAME** | Alias from one name to another name | `www.example.com` aliases `site.hosting.example` |
+| **MX** | Mail servers, with priorities | Directs incoming email for a domain |
+| **NS** | Name servers for a zone | Delegates `example.com` to its authoritative servers |
+| **TXT** | Text data associated with a name | Domain verification and email-authentication policies |
+| **SRV** | Service target, port, and priority/weight data | Some service-discovery and communications protocols |
+| **CAA** | Certificate-authority issuance policy | Restricts which certificate authorities may issue certificates |
+| **PTR** | Reverse lookup data | Maps an address in reverse-DNS space to a name |
 
-| Record Type | Purpose | Example Value | Description |
-| :--- | :--- | :--- | :--- |
-| **A** | Host to IPv4 | `example.com ──► 93.184.216.34` | Maps domain directly to an IPv4 address. |
-| **AAAA** | Host to IPv6 | `example.com ──► 2606:2800:220::1` | Maps domain to a 128-bit IPv6 address. |
-| **CNAME** | Alias to another domain | `www.example.com ──► example.com` | Redirects a subdomain to another domain. Cannot coexist with other records. |
-| **ALIAS / ANAME** | Root Domain Alias | `example.com ──► my-alb.aws.com` | Solves the CNAME limitation at the apex root. Resolves server-side to return an A record. |
-| **MX** | Mail Exchange | `example.com ──► mail.example.com` | Specifies mail servers responsible for receiving email. |
-| **NS** | Name Server | `example.com ──► ns1.provider.com` | Delegates a DNS zone to use a specific authoritative server. |
-| **TXT** | Text Metadata | `example.com ──► v=spf1 include:...` | Holds arbitrary text; used for domain verification and security (SPF, DKIM). |
-| **SRV** | Service Discovery | `_sip._tcp ──► 5060 server.com` | Defines the specific IP, port, and protocol for a service. Crucial for K8s/microservices. |
-| **CAA** | Cert Authority | `example.com ──► letsencrypt.org` | Restricts exactly which Certificate Authorities can issue SSL/TLS certificates for the domain. |
-| **PTR** | Pointer (Reverse) | `34.216.184.93 ──► example.com` | The reverse of an A record (IP to Domain). Vital for logging and email spam verification. |
----
+A CNAME points to another name, not an IP address, and ordinarily cannot coexist with other data at that same owner name. Because a zone apex (for example, `example.com`) must contain records such as SOA and NS, providers commonly offer proprietary `ALIAS`/`ANAME`-style features that synthesize address answers there. These are provider features, not a standard DNS record type. A PTR record is not automatically the inverse of an A/AAAA record; reverse DNS must be configured separately.
 
-## 4. DNS Caching & TTL (Time-To-Live)
+## Caching, TTL, and change management
 
-DNS query resolution is computationally and network-wise expensive. To minimize latency, caching is implemented at every level:
+A record's TTL is the maximum time a cache is asked to retain that answer before it should query again. A resolver may cache for less time, and some software or network devices may behave differently. TTL is therefore a useful control, not a promise that every client sees a change at an exact time.
 
-*   **Browser Cache**: Holds records for a few minutes.
-*   **OS Cache**: System-wide caching.
-*   **Router Cache**: Local network caching.
-*   **Recursive Resolver Cache**: Caches records globally for all users utilizing that resolver.
+Caching reduces lookup latency and load on authoritative servers. A longer TTL is often a good default for stable records. A shorter TTL can make planned changes easier to roll out, but increases repeat queries and does not make application failover instantaneous. Negative answers can also be cached, subject to their configured negative-caching policy.
 
-### Managing Cache Expiry (TTL)
+For a planned address migration, lower the TTL well in advance—at least the old TTL before the change is a useful minimum—then wait for that interval, change the record, verify traffic and resolution, and raise the TTL again if appropriate. Lowering TTL immediately before a change does not invalidate answers already cached under the previous, longer TTL.
 
-TTL (Time-To-Live) is the expiration timer set by the authoritative server, telling caches how long they can serve a record before checking back.
+## Anycast and DNS-based traffic steering
 
-```typescript
-interface DNSCacheEntry {
-    domain: string;
-    ipAddress: string;
-    ttlSeconds: number;
-    cachedAt: number; // Unix timestamp
-}
+**Anycast** means that multiple network locations advertise the same IP prefix. Internet routing directs a client toward a reachable route, often a nearby service location, but “nearest” is topological rather than necessarily geographic. DNS operators use Anycast to distribute resolver or authoritative-service traffic and to improve resilience. Routing changes may take time, and failover depends on routing configuration, health detection, and the surrounding network; it is not a guarantee of uninterrupted service.
 
-function isCacheExpired(entry: DNSCacheEntry): boolean {
-    const ageSeconds = (Date.now() - entry.cachedAt) / 1000;
-    return ageSeconds >= entry.ttlSeconds;
-}
-```
+DNS can also steer clients among endpoints:
 
-*   **Short TTL (e.g., 60s - 300s)**: High flexibility. If you change your server's IP, the change propagates rapidly. However, it increases read latency and load on your DNS servers.
-*   **Long TTL (e.g., 86400s / 24 hours)**: High speed. Clients retrieve cached records locally. However, migrating servers requires planning, as stale IPs will remain cached globally for up to 24 hours.
+- **Multiple address answers / round-robin:** A response includes multiple addresses, sometimes in a rotating order. Clients and resolvers may reorder, cache, or use only one address, so this is not a reliable per-request load balancer.
+- **Weighted answers:** An authoritative provider returns endpoints at configured proportions over a population of queries. Caching means the observed distribution can differ from the configured weights.
+- **Geographic or latency-based answers:** A DNS provider selects an endpoint using resolver location, network measurements, or optional client-subnet information. The resolver may be far from the user, and location is an imperfect proxy for application health and latency.
 
----
+Use DNS steering when coarse regional placement, failover between sites, or gradual traffic shifts are useful and the cache delay is acceptable. Use a health-aware load balancer or proxy for rapid per-connection decisions and health checks. A common design is DNS directing clients to a regional load-balancing layer, which then routes to healthy application instances.
 
-## 5. Anycast Routing in DNS
+## Security and privacy
 
-To handle millions of queries per second and mitigate DDoS attacks, DNS providers use **Anycast Routing**.
+Traditional DNS has no built-in confidentiality, and unauthenticated responses can be vulnerable to spoofing or cache poisoning. Other risks include changing registrar or authoritative-server settings without authorization (DNS hijacking) and abusing open recursive resolvers for reflection/amplification attacks.
 
-Unlike **Unicast** (where one IP routes to exactly one server), **Anycast** allows multiple servers in different physical locations to share the exact same IP address.
+- **DNSSEC** adds signatures that validating resolvers can use to verify the authenticity and integrity of DNS data through a chain of trust. It does not encrypt queries, hide names, or protect an endpoint from every form of compromise. Misconfigured signing or delegation can make a domain fail validation.
+- **DNS over TLS (DoT) and DNS over HTTPS (DoH)** encrypt the connection between a client and its chosen resolver, reducing exposure to observers on that path. They shift visibility and trust to that resolver; they do not by themselves prove that the returned data is authentic or hide lookups from the resolver.
+- **Operational controls** matter: protect registrar and DNS-provider accounts with strong authentication, limit who can change records, monitor changes, and avoid operating open recursive resolvers unless access is controlled.
 
-<Mermaid chart='flowchart LR[nl]
-    ClientUS["User (USA)"] -->|Queries 1.1.1.1| EdgeUS["Edge Server (New York)"][nl]
-    ClientEU["User (Germany)"] -->|Queries 1.1.1.1| EdgeEU["Edge Server (Frankfurt)"][nl]
-    ClientAS["User (Japan)"] -->|Queries 1.1.1.1| EdgeAS["Edge Server (Tokyo)"]' />
+## Design choices and failure modes
 
-*   **How it works**: The BGP (Border Gateway Protocol) routing path directs users to the topologically "nearest" data center advertising the Anycast IP.
-*   **Resiliency**: If the New York server goes down, BGP automatically re-routes US traffic to the next closest healthy server (e.g., Chicago or Frankfurt), ensuring 100% availability.
+DNS is best treated as a naming and coarse traffic-steering layer, not as a substitute for application health management. If an endpoint fails, changing its DNS answer does not retract answers already cached elsewhere. Clients may continue trying a stale address until their cache expires, and behavior varies across clients and intermediaries. Keep endpoints behind health-aware load balancing where rapid failover is a requirement, and design clients and services to tolerate connection failures and retries.
 
----
+When choosing a DNS setup, consider:
 
-## 6. DNS-Based Load Balancing
+1. **Who operates each layer?** Separate the recursive resolver (used by clients) from authoritative DNS (where zone records are published). A second authoritative provider can reduce dependence on one operator, but only if delegation, record synchronization, and change procedures are tested.
+2. **How quickly must changes take effect?** Choose TTLs based on change frequency, query volume, and tolerance for stale answers. Low TTLs have operational and query-load costs and still cannot ensure instant propagation.
+3. **What should happen during a regional outage?** DNS failover is useful for coarse site selection, but requires reliable health signals and accepts cache delay. Pair it with load balancing and a tested recovery plan.
+4. **What privacy and integrity are required?** Select resolver and transport policies deliberately; enable DNSSEC validation/signing where the operational chain can be maintained.
 
-Before traffic even reaches your load balancers or application servers, you can balance load at the DNS layer:
-
-1.  **Round-Robin DNS**: The authoritative server holds multiple `A` records for a single domain. When queried, it returns the list of IPs in a rotating order.
-    ```text
-    Request 1: example.com ──► [192.168.1.10, 192.168.1.11, 192.168.1.12]
-    Request 2: example.com ──► [192.168.1.11, 192.168.1.12, 192.168.1.10]
-    ```
-2.  **Weighted Round-Robin**: Directs a larger percentage of traffic to high-capacity servers (e.g., 70% to Server A, 30% to Server B).
-3.  **Geolocation DNS**: Resolves queries based on the client's country/region. A user in Tokyo gets resolved to a Tokyo data center IP, while a user in London gets a London IP, reducing initial page-load latency.
-
----
-
-## 7. DNS Security: Attacks & Mitigation
-
-Because the original DNS design (RFC 1034/1035) prioritized speed over security, it is vulnerable to exploitation.
-
-### Common Attacks
-
-*   **DNS Cache Poisoning**: Attackers inject fake DNS data into a recursive resolver's cache. Users attempting to visit `bank.com` are redirected to a phishing clone.
-*   **DNS Hijacking**: Modifying the DNS settings on the registrar or the server itself to point to malicious IPs.
-*   **DNS Amplification DDoS**: Attackers send small spoofed queries (with the victim's IP as source) to open DNS resolvers, requesting large TXT records. The resolvers amplify the traffic volume and flood the victim.
-
-### Protection Frameworks
-
-*   **DNSSEC (Domain Name System Security Extensions)**: Adds cryptographic digital signatures to existing DNS records. Resolvers verify these signatures against a chain of trust starting at the Root Zone, guaranteeing that the records have not been tampered with.
-*   **DNS over HTTPS (DoH) / DNS over TLS (DoT)**: Traditional DNS queries are sent in plaintext, allowing ISPs or attackers on public Wi-Fi to sniff domain lookups. DoH/DoT encrypts queries within an HTTPS or TLS session, preventing eavesdropping and man-in-the-middle manipulation.
-
----
-
-## 8. Advanced Engineering Considerations
-
-System designers must understand the limitations of DNS at scale, particularly regarding routing precision and cache staleness.
-
-### EDNS Client Subnet (ECS) & Geolocation
-Traditional DNS masks user IPs because the Authoritative Server only sees the Recursive Resolver's IP. If a user in Tokyo uses a public resolver located in the US, standard Geolocation DNS will mistakenly route them to a US data center.
-
-* **The Fix:** **ECS (RFC 7871)** allows recursive resolvers to forward the first few octets of the user’s IP address (e.g., `192.168.1.0/24`) to the authoritative server. This ensures localized routing accuracy for Geolocation DNS without violating user privacy.
-
-### The Failover Limitation (Sticky Cache)
-DNS is a slow-moving control plane. If an active server dies, updating a DNS record to point to a backup server introduces a propagation delay dictated by the TTL. Because downstream ISPs, browsers, and routers ignore TTLs or enforce minimums, a significant percentage of users will continue to hit the dead server long after you update your records.
-
-> **Architectural Law:** Never rely on DNS for zero-downtime, instantaneous application failover. Instead, use DNS to point to an Anycast-backed Layer 4/7 Load Balancer or Reverse Proxy fleet, which handles sub-second health-checks and routes traffic dynamically away from dead compute instances.
-
----
-
-## 9. Best Practices for System Designers
-
-1.  **Dual-DNS Provider Strategy**: Avoid absolute dependence on a single provider (e.g., Dyn DNS outage in 2016). Use two independent authoritative DNS providers.
-2.  **Graceful TTL Transition**: When preparing for server migrations, reduce the record's TTL to 5 minutes at least 24 hours in advance. Once the migration is complete, restore the TTL to 24 hours.
-3.  **Implement Anycast & Geolocation**: Always front your applications with an Anycast DNS provider (e.g., Cloudflare, Route 53) to guarantee low-latency connections globally.
+The practical goal is not to make DNS a perfect global switch. It is to make naming, delegation, caching, and endpoint selection predictable—and to put fast health-based decisions at the layer that can observe live connections and service health.

@@ -8,125 +8,91 @@ category: Building Blocks
 
 # Content Delivery Networks (CDNs)
 
-A **Content Delivery Network (CDN)** is a geographically distributed system of edge servers (Points of Presence, or PoPs) that caches and delivers web content to users. By placing edge servers close to users, CDNs minimize physical network latency (Round Trip Time), offload massive amounts of bandwidth from origin servers, and protect application infrastructure from DDoS attacks.
+A **content delivery network (CDN)** is a service that serves content through a distributed network of servers. Its nearby servers, often called **edges** or **points of presence (PoPs)**, cache copies of responses so users can often fetch them without contacting the application's **origin** (the server or storage system that owns the source content). A CDN can reduce the distance data travels, lower origin traffic, and absorb some traffic spikes. It does not make every request fast or guarantee protection from every outage or attack: uncached and personalized requests may still depend on the origin.
 
----
+## How users reach an edge
 
-## 1. GeoDNS vs. Anycast CDN Routing
+CDNs use routing and DNS to direct traffic to an edge. “Nearest” can mean geographically close, but network topology, congestion, provider policy, and health also affect which edge is chosen.
 
-To deliver content with low latency, a CDN must route users' requests to the nearest edge server. This is accomplished using two routing technologies:
+### GeoDNS
 
-### 1. GeoDNS Routing
-When a client resolves a domain name, the DNS server inspects the client's resolver IP address, determines its geographic location, and returns the IP address of the closest CDN data center.
+**GeoDNS** returns different DNS answers based on an estimate of the requester's location. DNS (the Domain Name System) translates a hostname into an address. The estimate may use the recursive resolver's IP rather than the user's own address, so public resolvers, VPNs, and mobile networks can make the location less accurate. DNS answers are also cached for a time-to-live (TTL), so a changed answer does not instantly reach every client.
 
-<Mermaid chart='flowchart TD[nl]
-    ClientUS["User (New York)"] -->|Resolve cdn.com| DNS["GeoDNS Server"][nl]
-    DNS -->|US IP -> Return NY Edge IP| ClientUS[nl]
-    ClientEU["User (Berlin)"] -->|Resolve cdn.com| DNS[nl]
-    DNS -->|EU IP -> Return Frankfurt Edge IP| ClientEU' />
+<Mermaid chart="flowchart TD[nl]
+    U[User] --> R[Recursive DNS resolver][nl]
+    R --> D[Geo-aware authoritative DNS][nl]
+    D -->|DNS answer for estimated region| R[nl]
+    R --> U[nl]
+    U -->|HTTPS request to returned address| E[Selected CDN edge]" />
 
-*   *Downside*: If a user utilizes a public DNS resolver (like Google DNS) in a different country, the GeoDNS resolver might route the user to an incorrect location.
+### Anycast
 
-### 2. Anycast Routing (Recommended)
-Multiple CDN edge locations advertise the exact same IP address using BGP (Border Gateway Protocol). Routers across the internet naturally route packets to the topologically closest edge server.
+With **Anycast**, multiple network locations announce the same IP address. Internet routers use the Border Gateway Protocol (BGP) to select a route according to network policy and topology; this often reaches a nearby provider edge, but not necessarily the geographically closest one. Route changes can redirect traffic after a failure, but convergence takes time and depends on what the provider withdraws and detects. It is not an instant or guaranteed failover mechanism. CDNs may combine Anycast with DNS-based steering.
 
-<Mermaid chart='flowchart LR[nl]
-    ClientUS["User (New York)"] -->|Send packet to 1.1.1.1| EdgeUS["Edge Server (New York)"][nl]
-    ClientEU["User (Berlin)"] -->|Send packet to 1.1.1.1| EdgeEU["Edge Server (Frankfurt)"]' />
+## Pull and push caching
 
-*   *Upside*: Zero DNS latency penalty. If an edge location experiences a outage, BGP automatically re-routes traffic to the next closest healthy location, providing seamless failover.
+A cache stores a copy of a response for reuse. A **cache hit** means the requested object is available and usable at the edge; a **cache miss** means the edge must obtain it elsewhere, commonly from the origin. Cacheability depends on the response policy and request, not just on whether a file looks static.
 
----
+### Pull (origin fetch)
 
-## 2. Push vs. Pull Caching Topologies
+In a **pull** setup, the edge fetches an object from the origin on a miss and may retain it for later requests. This avoids preloading objects nobody requests and is a common fit for websites and static assets. The first request in a region can be slower; a surge of misses can overload the origin unless the CDN coalesces requests, uses an origin shield, or the application otherwise limits the work.
 
-CDNs fetch and store content from origin servers using one of two primary caching strategies:
+<Mermaid chart="sequenceDiagram[nl]
+    actor User[nl]
+    participant Edge as CDN edge cache[nl]
+    participant Origin[nl]
+    User->>Edge: Request /assets/logo.png[nl]
+    Edge->>Origin: Fetch on cache miss[nl]
+    Origin-->>Edge: Image and cache policy[nl]
+    Edge-->>User: Return image and store eligible response[nl]
+    User->>Edge: Later request[nl]
+    Edge-->>User: Return cached copy if still fresh" />
 
-### 1. Pull CDN (Origin-Pull)
-The CDN edge server acts as a lazy cache. When a request arrives, the edge checks if the asset is in its cache. If it is (Cache Hit), it serves it immediately. If not (Cache Miss), it fetches the asset from the origin server, caches it for future requests, and returns it to the user.
+### Push (pre-positioned content)
 
-<Mermaid chart='sequenceDiagram[nl]
-    autonumber[nl]
-    actor Client as User Browser[nl]
-    participant Edge as CDN Edge Server (Cache)[nl]
-    participant Origin as Origin App Server[nl]
-[nl]
-    Client->>Edge: Request /static/logo.png[nl]
-    Note over Edge: Cache Check (Miss)[nl]
-    Edge->>Origin: Fetch /static/logo.png[nl]
-    Origin-->>Edge: Return logo.png + Cache-Control: max-age=86400[nl]
-    Note over Edge: Save logo.png to Cache[nl]
-    Edge-->>Client: Return logo.png[nl]
-[nl]
-    Note over Client, Edge: Subsequent Request (Hit)[nl]
-    Client->>Edge: Request /static/logo.png[nl]
-    Edge-->>Client: Return logo.png (Cached)' />
+In a **push** setup, a publisher uploads content to CDN-managed storage or explicitly preloads it before users request it. This is useful for large, planned releases such as software downloads or game patches. It can avoid a first-request fetch from the application origin, but requires a publishing and cleanup process, storage, and often propagation time. Uploading content does not imply that every edge already has a copy: providers differ in how and when they distribute it, and a miss may still occur.
 
-*   **Best for**: Highly dynamic traffic, websites, API responses, and standard static web assets (images, CSS, JS).
-*   **Pros**: Low storage overhead (only caches requested files).
+## HTTP cache policy
 
-### 2. Push CDN
-The application explicitly uploads (pushes) files to the CDN storage bucket before any user requests them. Edge servers retrieve content directly from the CDN bucket.
+The origin can communicate caching rules using the HTTP `Cache-Control` response header. A **shared cache** is a cache used by multiple users, such as a CDN; a browser cache is private to one user. These directives are examples, and a CDN's configured rules may also affect behavior.
 
-<Mermaid chart='flowchart LR[nl]
-    Origin["Origin Build Server"] -->|1. Upload build assets| CDNBucket["CDN Storage Bucket"][nl]
-    CDNBucket -->|2. Sync globally| EdgeEU["Edge Frankfurt"][nl]
-    CDNBucket -->|2. Sync globally| EdgeUS["Edge New York"][nl]
-    User["User Browser"] -->|3. Fetch directly| EdgeEU' />
+- `Cache-Control: public, max-age=3600` permits shared and private caches to store a response and considers it fresh for up to an hour. `max-age` applies to caches generally.
+- `Cache-Control: private, no-store` says not to store the response in shared caches, and `no-store` instructs caches not to store it. This is appropriate for sensitive or user-specific responses, but does not replace application authorization.
+- `Cache-Control: public, max-age=60, s-maxage=3600` gives shared caches a one-hour freshness lifetime while other caches use one minute. `s-maxage` is for shared caches and takes precedence over `max-age` there.
+- `stale-while-revalidate=60` permits a cache to serve a stale response for a limited window while it revalidates in the background, where supported. This trades freshness for availability and lower latency; it is unsuitable when even briefly old data is unacceptable.
 
-*   **Best for**: Large software downloads, game patches, and video files where the first user's request cannot suffer a cache-miss latency penalty.
-*   **Pros**: 100% Cache Hit rate. Zero load on the primary application servers during traffic spikes.
+A cache key determines which requests share a stored response. It commonly includes the URL and may include selected headers or cookies. A key that omits a meaningful language, device, or authorization distinction can serve the wrong variant; including too many values fragments the cache and reduces reuse. Avoid caching personalized responses as public content, and verify how the CDN treats query strings, cookies, and request headers.
 
----
+## Keeping cached content fresh
 
-## 3. Caching Semantics & Cache-Control Headers
+A **TTL** (time to live) bounds how long a response is considered fresh. Longer freshness periods improve reuse but can delay updates. Once stale, an edge might revalidate with the origin, fetch a new copy, or serve stale content if policy permits.
 
-CDNs rely on standard HTTP response headers sent by the origin server to manage caching policies:
+For deployable assets, **content fingerprinting** puts a content hash in the URL, such as `app.a8f2c9.js`. A changed file gets a new URL, so browsers and CDNs can safely cache each immutable version for a long time. The HTML that points to the asset still needs an appropriate freshness policy, and old versions should remain available while clients may reference them.
 
-*   `Cache-Control: public, max-age=31536000`: Allows any CDN and browser to cache the response for up to 1 year ($31,536,000$ seconds).
-*   `Cache-Control: private, no-store`: Prevents the CDN from caching the response. The request must go to the origin every time (e.g., user profiles, checkout pages).
-*   `Cache-Control: s-maxage=86400`: Overrides the standard `max-age` value exclusively for shared caches (CDNs), allowing a different cache lifetime for CDNs than for users' browsers.
-*   `stale-while-revalidate=3600`: Tells the CDN to serve stale (expired) content from the cache if requested, while asynchronously spawning a background request to fetch fresh data from the origin.
+**Purge** or invalidation requests ask the CDN to remove or refresh cached entries. Purges can help with urgent corrections, but propagation is provider-dependent, may be rate-limited, and does not necessarily clear browser caches. Prefer versioned URLs for routine releases and reserve purges for cases that need them. For frequently changing data, consider short freshness, conditional revalidation, or not caching it.
 
----
+## Edge compute
 
-## 4. Cache Invalidation Strategies
+Some CDNs run code near the user, commonly called **edge compute**. A request can be inspected or transformed at an edge before being served or forwarded to the origin. Examples include redirects, request validation, selecting an image format from the `Accept` header, and lightweight geographic customization.
 
-One of the greatest challenges in CDN management is ensuring that users receive fresh content when updates are deployed.
+<Mermaid chart="flowchart LR[nl]
+    C[Client] --> E[CDN edge][nl]
+    E --> W[Optional edge code][nl]
+    W -->|Eligible cached response| C[nl]
+    W -->|Cache miss or dynamic work| O[Origin][nl]
+    O --> W[nl]
+    W --> C" />
 
-1.  **Time-To-Live (TTL)**: The simplest approach. Allow files to naturally expire after a set time.
-    *   *Trade-off*: Long TTLs improve performance but delay update delivery.
-2.  **Versioned / Fingerprinted URLs (Recommended)**: Append a hash of the file's content to its filename (e.g., `main.a8f2c9.js`).
-    *   *How it works*: When you deploy a new version, the filename changes. The CDN views this as a completely new request and pulls the fresh file immediately. Old URLs can be cached indefinitely.
-3.  **Active Purging (Invalidation)**: Send an API request to the CDN provider to force-clear a specific URL path (e.g., `/images/banner.png`) or a wildcard path (e.g., `/images/*`).
-    *   *Trade-off*: Fast, but purging across thousands of global servers can take from seconds to minutes and can be rate-limited or expensive.
+Edge code can reduce round trips for suitable tasks, but it runs within provider-specific limits and may have less memory, execution time, or access to data than an origin service. Avoid placing authoritative business logic at many edges unless consistency, deployment, observability, and rollback are well understood. Authentication checks at the edge can reject requests early, but must be correctly implemented and do not eliminate authorization checks required by the origin.
 
----
+## Security, resilience, and origin load
 
-## 5. Modern CDN Superpower: Edge Compute
+A CDN can provide traffic filtering, TLS termination, rate controls, and a web application firewall (WAF), which applies rules to HTTP requests. These features can reduce the load reaching an origin, but configuration matters: false positives can block legitimate users, and a CDN is not a substitute for secure application code. To benefit from edge filtering, restrict direct origin access where practical; otherwise attackers may bypass the CDN and contact the origin directly.
 
-Modern CDNs do not just serve static files; they run serverless code at the edge (e.g., Cloudflare Workers, AWS Lambda@Edge).
+A **distributed denial-of-service (DDoS)** attack attempts to overwhelm a service with traffic or requests. A CDN's distributed capacity and provider defenses can absorb or filter some attacks, but protection depends on the service plan, attack type, and configuration—not a blanket guarantee.
 
-<Mermaid chart="flowchart LR\n
-    Client['Client Browser'] -->|Request| Edge['CDN Edge Server']\n
-    subgraph EdgeCompute['Edge Compute Execution']\n
-        Worker['Edge Worker Script'] -->|Inject headers / A-B Test / Redirect| Router['Router']\n
-    end\n
-    Edge --- EdgeCompute\n
-    EdgeCompute -->|Response| Client" />
+An **origin shield** is an additional shared cache layer between many edge locations and the origin. It can consolidate repeated misses and reduce origin work, especially during a popular cache fill. It adds another hop and does not prevent overload when content is uncached, uncacheable, or requested with many distinct cache keys. For high-impact content, combine suitable cache policy with request coalescing, origin capacity limits, and graceful behavior when the origin is unavailable.
 
-### Key Edge Use Cases
-*   **A/B Testing**: Intercept client requests at the edge and route 50% of users to version A and 50% to version B without hitting the origin database.
-*   **Dynamic Image Optimization**: Read the client's `Accept` headers to detect if the browser supports next-gen image formats (WebP/AVIF), converting images on the fly at the edge.
-*   **Edge Authentication**: Validate JWT signatures at the edge, blocking unauthorized requests before they consume origin compute resources.
-*   **Geo-Customization**: Detect user country headers at the edge to serve localized pages or block restricted regions (Geofencing).
+## Choosing a CDN strategy
 
----
-
-## 6. CDN Security & Resiliency
-
-Because CDNs stand between the internet and your servers, they provide a critical shield for your infrastructure:
-
-*   **DDoS Mitigation**: CDNs possess massive global bandwidth capacity (often hundreds of Terabits/sec). They absorb volumetric DDoS floods (like SYN flood or HTTP flood) across their global network, neutralizing the attack before it touches your network gateway.
-*   **Web Application Firewall (WAF)**: Filters malicious request payloads (e.g., SQL injections, Cross-Site Scripting (XSS)) at the edge.
-*   **Origin Shielding**: A strategy where a dedicated regional CDN cache stands between the edge servers and your origin. This prevents thousands of edge servers from concurrently pulling from your origin during a cache stampede.
+Start by identifying which responses are safe to share and how quickly they must reflect changes. Use long-lived, fingerprinted URLs for immutable assets; use shorter freshness or revalidation for changing public content; bypass shared caching for sensitive personalized data. Measure hit ratio, origin request rate, latency, and stale/error responses by region. A high hit ratio is useful only if the cached representation is correct and fresh enough for the product.

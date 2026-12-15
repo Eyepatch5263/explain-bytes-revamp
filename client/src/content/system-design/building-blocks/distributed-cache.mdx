@@ -8,163 +8,89 @@ category: Building Blocks
 
 # Distributed Caching
 
-Caching is the process of storing frequently accessed data in a temporary, high-speed memory layer (typically RAM) to serve reads faster and reduce load on backend databases. While local caching stores data within a single server instance, a **Distributed Cache** provides a shared, centralized cache layer accessible by all application instances.
+A **cache** keeps a copy of data in a faster storage layer so a service can reuse it instead of repeatedly doing slower work, such as querying a database. Caches commonly use memory, but they are not automatically authoritative or durable: entries can expire, be evicted, or disappear. A **distributed cache** is a cache service reached over the network and shared by multiple application instances.
 
----
+Caching is useful when repeated reads are costly and a slightly old result is acceptable, or when the application has a deliberate way to keep copies current. It adds another system to operate, and a cache miss still requires the underlying work.
 
-## 1. Caching Topologies: Local vs. Distributed
+## Local and distributed cache topologies
 
-How you position your cache layer determines how easily you can scale:
+A local cache lives inside one application process. It avoids a network request, but each server has its own copy; updates and expirations can therefore leave instances with different values. A shared distributed cache gives instances a common cache service, but adds network latency and a dependency that can itself fail.
 
-<Mermaid chart='flowchart TD[nl]
-    subgraph LocalCache["1. Local In-Memory Cache"][nl]
-        ClientA["Client"] --> LB1["Load Balancer"][nl]
-        LB1 --> App1["App Server A[br](Local Cache)"][nl]
-        LB1 --> App2["App Server B[br](Local Cache)"][nl]
-    end[nl]
-[nl]
-    subgraph DistributedCache["2. Centralized Distributed Cache"][nl]
-        ClientB["Client"] --> LB2["Load Balancer"][nl]
-        LB2 --> App3["App Server A"][nl]
-        LB2 --> App4["App Server B"][nl]
-        App3 -->|Shared Network Query| CentralCache[("Central Redis / Memcached")][nl]
-        App4 -->|Shared Network Query| CentralCache[nl]
-    end' />
+<Mermaid chart="flowchart TD[nl]
+    Client[Client] --> LB[Load Balancer][nl]
+    LB --> AppA[App server A][nl]
+    LB --> AppB[App server B][nl]
+    AppA --> LocalA[Local cache A][nl]
+    AppB --> LocalB[Local cache B][nl]
+    AppA --> Shared[(Shared distributed cache)][nl]
+    AppB --> Shared[nl]
+    AppA --> DB[(Database)][nl]
+    AppB --> DB" />
 
-*   **Local Cache**: Session or app state stored in the application's RAM (e.g., node-cache, Java Guava).
-    *   *Downside*: Inconsistent data. If App Server A updates a user record, Server B doesn't know, leading to inconsistent views.
-*   **Distributed Cache**: A dedicated cache cluster (e.g., Redis, Memcached) accessible via network calls.
-    *   *Upside*: Data consistency. Every application instance queries the same cache, making horizontal scaling simple.
+Local and distributed caching can also be combined: an instance may check its local cache first, then a shared cache, then the database. That can reduce latency, but makes invalidation and freshness harder because there are now multiple copies to coordinate. A shared cache does not, by itself, guarantee that every reader sees the newest database value.
 
----
+## Choose a read and write strategy
 
-## 2. Caching Strategies (Data Flow Patterns)
+A **cache miss** means the requested item is not available in the cache. The strategy determines who loads data on a miss and how writes reach the database. These are common patterns, not guarantees of consistency: database and cache operations usually do not share one atomic transaction.
 
-How data is synchronized between the client, cache, and database depends on your read-to-write ratio and consistency requirements:
+### Cache-aside (lazy loading)
 
-### 1. Cache-Aside (Lazy Loading)
-The application handles all data operations. It queries the cache first. If a cache miss occurs, the application fetches data from the database, writes it to the cache, and returns it.
+The application checks the cache. On a miss, it reads the database, places the result in the cache, and returns it. On a write, it updates the database and typically deletes the corresponding cache entry so a later read reloads it.
 
-<Mermaid chart='sequenceDiagram[nl]
-    autonumber[nl]
-    actor App as Application[nl]
-    participant Cache as Cache (Redis)[nl]
+<Mermaid chart="sequenceDiagram[nl]
+    participant App as Application[nl]
+    participant Cache as Cache[nl]
     participant DB as Database[nl]
-[nl]
-    App->>Cache: GET user:100[nl]
-    Cache-->>App: Cache MISS[nl]
-    App->>DB: Query user:100[nl]
-    DB-->>App: User Data[nl]
-    App->>Cache: SET user:100 (TTL: 1 hour)[nl]
-    App-->>App: Return User Data' />
+    App->>Cache: Get user:100[nl]
+    Cache-->>App: Miss[nl]
+    App->>DB: Read user:100[nl]
+    DB-->>App: User data[nl]
+    App->>Cache: Store data with TTL[nl]
+    App-->>App: Return data" />
 
-*   **Best For**: Read-heavy workloads.
-*   **Pros**: Only caches requested data; database failures do not completely crash writes.
-*   **Cons**: Cache miss penalty (two network hops on miss); data can become stale if database updates bypass the cache.
+This pattern is a good default for read-heavy data that can be recomputed or reloaded. It avoids filling the cache with data nobody requests, but first reads pay for both cache and database access. If a database update and cache invalidation race with a cache fill, an older value can be put back; a time-to-live (TTL), meaning a set expiration period, limits how long an entry can remain. Updates made outside the application's invalidation path can also leave stale values until expiration.
 
-### 2. Write-Through
-The application writes data to the cache and the database in a single transaction. The write is only considered successful when both operations complete.
+### Write-through
 
-<Mermaid chart='sequenceDiagram[nl]
-    autonumber[nl]
-    actor App as Application[nl]
-    participant Cache as Cache (Redis)[nl]
-    participant DB as Database[nl]
-[nl]
-    App->>Cache: Write user data[nl]
-    Cache->>DB: Save user data[nl]
-    DB-->>Cache: Acknowledged[nl]
-    Cache-->>App: Success (200 OK)' />
+With write-through, the application writes to the database and updates the cache as part of the write path, often through a cache library or service. The write is reported successful according to an explicitly chosen acknowledgement policy. Since most cache and database systems cannot commit atomically together, a failure between the two writes can still leave them out of sync; retries, version checks, or reconciliation may be needed.
 
-*   **Best For**: Applications requiring strong consistency between cache and database.
-*   **Pros**: Cached data is never stale.
-*   **Cons**: High write latency; write-once data floods the cache.
+Write-through is useful when recently written values are likely to be read soon and keeping the cache warm matters. It adds work and latency to writes and may cache data that is never read. It does not automatically provide strong consistency across all readers.
 
-### 3. Write-Behind (Write-Back)
-The application writes data directly to the cache. The cache layer immediately acknowledges the write. A background process asynchronously pushes these updates to the database.
+### Write-behind (write-back)
 
-<Mermaid chart='sequenceDiagram[nl]
-    autonumber[nl]
-    actor App as Application[nl]
-    participant Cache as Cache (Redis)[nl]
-    participant DB as Database[nl]
-[nl]
-    App->>Cache: Write user data[nl]
-    Cache-->>App: Success (Fast Ack)[nl]
-    Note over Cache: Queue write in background[nl]
-    Cache->>DB: Asynchronous DB batch write' />
+With write-behind, the cache acknowledges a write before the database has stored it. A background worker later batches or asynchronously applies the updates. This can reduce foreground latency and smooth bursts, but creates a window in which the database is behind. If queued updates are lost, overwritten incorrectly, or applied more than once, data may be lost or corrupted. Use it only when the system can tolerate that risk and has durable queues, retry handling, ordering/idempotency rules, and monitoring appropriate to the data.
 
-*   **Best For**: Write-heavy workloads (e.g., streaming logs, real-time counters).
-*   **Pros**: Low write latency; buffers database writes.
-*   **Cons**: Risk of data loss if the cache server crashes before the background write completes.
+It may suit reconstructible or loss-tolerant workloads such as some counters and telemetry. It is generally a poor fit for authoritative records, such as financial transactions, unless the write path has additional durable guarantees.
 
----
+## Prevent cache failures from overwhelming the database
 
-## 3. High-Scale Caching Disasters & Mitigations
+When a cache is unavailable or ineffective, requests can fall through to the database. Plan for that load rather than assuming the cache will always be present. **TTL jitter** means adding a small random offset to expiration times to avoid many entries expiring together; it helps with synchronized expirations but cannot protect against every cache outage.
 
-Under heavy load, simple caching setups can experience failures that can cascade and take down backend databases.
+### Cache penetration: repeated requests for absent data
 
-### 1. Cache Penetration
-An attacker queries keys that do not exist in either the cache or the database (e.g., `GET user:invalid-id-9999`). Every query results in a cache miss, forwarding all requests to the database, eventually overloading it.
+If callers repeatedly request keys that do not exist, each lookup may miss and reach the database. Validate input when possible, and consider briefly caching a confirmed “not found” result (negative caching). Keep its TTL short enough that newly created records become visible promptly.
 
-<Mermaid chart='flowchart LR[nl]
-    Client["Attacker / Client"] -->|GET invalid_key| Cache["Cache (Miss)"][nl]
-    Cache -->|Query database every time| DB["Database (Overloaded)"]' />
+A **Bloom filter** is a compact probabilistic structure that can say a value is definitely absent or might be present. It can reject some nonexistent keys before a database lookup, but may report “possibly present” for absent keys; it should not be treated as the source of truth. It also needs an update/rebuild strategy as the dataset changes.
 
-*   **Mitigation 1 (Cache Nulls)**: If a key does not exist in the database, write a placeholder value (e.g., `null` or `"{}"`) with a short TTL (e.g., 5 minutes) to the cache.
-*   **Mitigation 2 (Bloom Filters)**: Position an in-memory Bloom Filter before the cache. The filter quickly rejects requests for keys that do not exist in the dataset.
+### Cache avalanche: many misses at once
 
----
+An avalanche is a burst of misses caused, for example, by synchronized expirations or a cache outage. Randomized TTLs reduce synchronized expiry. During a cache outage, use database connection limits, request rate limiting, load shedding, and fallback behavior to prevent every request from stampeding the database. Replication and failover can improve cache availability, but do not remove the need to protect the database or test failure behavior.
 
-### 2. Cache Avalanche
-A large number of cached keys expire at the exact same time, or the cache cluster itself crashes. This causes all subsequent queries to hit the database simultaneously, causing a database crash.
+### Hot-key stampede: duplicate work for one popular key
 
-<Mermaid chart='flowchart TD[nl]
-    Keys["1. Thousands of Keys Expire simultaneously"] --> Misses["2. Massive Cache Misses"][nl]
-    Misses --> DB["3. Database flooded with queries (Crashes)"]' />
+A **hot key** is a value requested much more often than other values. If it expires, many requests may load the same value concurrently. One approach is request coalescing: allow one request per key to refresh the value while others wait briefly or use a still-valid stale value. A distributed lock can coordinate refreshes across application instances, but lock expiry, owner crashes, and retries need careful handling; locks are not a substitute for bounded waits or database capacity controls.
 
-*   **Mitigation 1 (Randomized TTL)**: Add a random jitter to the TTL of every key when writing (e.g., instead of 1 hour, set it to $1 \text{ hour} \pm \text{random}(1\text{ to }10\text{ minutes})$).
-*   **Mitigation 2 (High-Availability Cache)**: Run Redis in Sentinel or Cluster mode with primary-replica replication to survive node failures.
+For example, on a miss for `article:42`, one worker can fetch from the database while other requests wait for that result. If serving stale data is acceptable, the application can refresh asynchronously while continuing to serve the prior value for a short grace period. Choose based on the freshness requirement.
 
----
+## Redis and Memcached: practical differences
 
-### 3. Cache Breakdown (Cache Stampede)
-A highly popular "hot key" (e.g., a breaking news article) expires. Because the key is queried thousands of times per second, the cache miss triggers duplicate queries to the database before the first query can write the result back to the cache.
+Redis and Memcached are both networked in-memory key-value systems. Their capabilities vary by version and configuration, so verify the deployed version and client behavior rather than relying on a feature table as a contract.
 
-*   **Mitigation (Mutex Locks)**: When a cache miss occurs, the first thread acquires a distributed mutex lock (e.g., Redis `SETNX`) to query the database. Other threads wait for the lock to release or read the cached value once populated, preventing duplicate database hits.
-
-```typescript
-async function getHotKeyWithLock<T>(key: string, fetchDbFn: () => Promise<T>, ttl: number): Promise<T> {
-    const cached = await redis.get(key);
-    if (cached) return JSON.parse(cached);
-
-    const lockKey = `lock:${key}`;
-    const acquiredLock = await redis.set(lockKey, "1", "EX", 10, "NX");
-
-    if (acquiredLock) {
-        // Only one process queries the database
-        const data = await fetchDbFn();
-        await redis.setex(key, ttl, JSON.stringify(data));
-        await redis.del(lockKey);
-        return data;
-    } else {
-        // Wait and retry
-        await sleep(100);
-        return getHotKeyWithLock(key, fetchDbFn, ttl);
-    }
-}
-```
-
----
-
-## 4. Redis vs. Memcached
-
-When selecting a distributed caching engine, these are the core differences to consider:
-
-| Feature | Redis | Memcached |
+| Consideration | Redis | Memcached |
 | :--- | :--- | :--- |
-| **Data Structures** | Rich (Strings, Lists, Hashes, Sets, Sorted Sets, HyperLogLogs, Geospatial). | Simple (Strings only - key/value blobs). |
-| **Threading Model** | Single-threaded event loop (uses multi-threading only for disk I/O in newer versions). | Multi-threaded (scales easily with more CPU cores). |
-| **Persistence** | Supported (RDB snapshots, AOF append logs). Can act as a database. | No persistence (in-memory only). |
-| **Eviction Algorithms** | LRU, LFU, Random, TTL. | LRU only. |
-| **Replication** | Built-in (Master-Replica clusters). | Requires client-side routing logic. |
+| Data model | Offers data structures such as strings, hashes, lists, sets, and sorted sets. | Primarily stores opaque values addressed by keys; applications serialize structured data. |
+| Typical fit | Useful when its data structures, atomic operations, or configured persistence/replication features are needed. | Useful as a straightforward distributed object cache with simple operations. |
+| Persistence and recovery | Persistence options exist, but durability depends on configuration and are not a replacement for a database backup strategy. | Commonly operated as an ephemeral cache; plan for data to be lost on restart or eviction. |
+| Scaling and availability | Clustering, replication, and failover options exist, with operational tradeoffs. | Commonly scales by distributing keys across nodes in the client or proxy; node loss can make keys unavailable. |
+
+Choose based on required operations, value sizes, latency, availability, persistence needs, client support, and operational familiarity. Neither product makes cache contents inherently consistent with a separate database. For either, define behavior for misses, expiration, eviction (removing entries under memory pressure), timeouts, and cache outages.

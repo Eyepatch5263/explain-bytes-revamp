@@ -8,338 +8,220 @@ category: Building Blocks
 
 # API Design
 
-An **Application Programming Interface (API)** is a contract between two pieces of software. It defines how a client (e.g., a mobile app or another microservice) can request data or perform actions on a server. In system design, the API is the single most important interface you design — every user interaction, every service-to-service call, flows through an API.
+An **application programming interface (API)** is a contract that lets one software component ask another to read data or perform an action. The contract describes what requests are accepted, what responses mean, and how errors are reported. A mobile app calling a backend and one backend service calling another are both API clients.
 
-Think of an API like a restaurant menu. The menu (API) tells you what dishes (operations) are available, what ingredients you need to provide (request parameters), and what you'll get back (response format). The kitchen (server) handles the complexity internally.
+Think of an API as a restaurant menu: it describes what can be requested and what information is needed, without exposing how the kitchen prepares it. A good API makes common tasks clear, handles failure predictably, and can evolve without surprising existing clients.
 
----
+## REST: resources and HTTP methods
 
-## 1. The Three Major API Paradigms
+**REST** (Representational State Transfer) is an architectural style commonly used with HTTP. A resource—such as a user, order, or post—is identified by a URL, and HTTP methods express the operation. Real APIs often follow REST conventions without satisfying every formal REST constraint.
 
-There are three dominant paradigms for building APIs. Each was designed for a different set of problems.
+| Method | Typical intent | Example |
+| :--- | :--- | :--- |
+| `GET` | Read a representation | `GET /api/users/123` |
+| `POST` | Submit data, often to create something or trigger an operation | `POST /api/posts` |
+| `PUT` | Replace a resource at a known URL | `PUT /api/users/123` |
+| `PATCH` | Apply a partial change | `PATCH /api/users/123` |
+| `DELETE` | Remove a resource | `DELETE /api/users/123` |
 
-### 1. REST (Representational State Transfer)
+An HTTP request is **stateless** when each request carries the information needed to process it; the server need not remember conversational state from a prior request. Statelessness does not mean the server stores no application data or that authentication is unnecessary.
 
-REST is the most widely adopted API style on the web. It models everything as a **Resource** — a noun you can perform actions on using standard HTTP methods.
+```http
+GET /api/v1/posts?limit=20
 
-**Core Principles:**
-*   **Resources are identified by URLs**: Each entity (user, order, product) has a unique URL endpoint.
-*   **Standard HTTP methods map to CRUD operations**:
+HTTP/1.1 200 OK
+Content-Type: application/json
 
-| HTTP Method | Operation | Example | Description |
-| :--- | :--- | :--- | :--- |
-| `GET` | Read | `GET /api/users/123` | Fetch user 123 |
-| `POST` | Create | `POST /api/users` | Create a new user |
-| `PUT` | Replace | `PUT /api/users/123` | Replace the entire user 123 resource |
-| `PATCH` | Partial Update | `PATCH /api/users/123` | Update only specific fields of user 123 |
-| `DELETE` | Delete | `DELETE /api/users/123` | Delete user 123 |
-
-*   **Stateless**: Each request from the client must contain all the information the server needs. The server does not store client session state between requests.
-
-**Example: A REST API for a Blog**
-
-```graphql
-# Get all posts (with pagination)
-GET /api/v1/posts?page=1&limit=20
-Response: { "data": [...], "nextPage": 2, "totalCount": 150 }
-
-# Get a single post
-GET /api/v1/posts/42
-Response: { "id": 42, "title": "Hello", "author": { ... }, "comments": [...] }
-
-# Create a post
-POST /api/v1/posts
-Body: { "title": "New Post", "content": "..." }
-Response: 201 Created { "id": 43, ... }
-
-# Update a post
-PATCH /api/v1/posts/42
-Body: { "title": "Updated Title" }
-Response: 200 OK { "id": 42, "title": "Updated Title", ... }
-
-# Delete a post
-DELETE /api/v1/posts/42
-Response: 204 No Content
+{"items":[{"id":"42","title":"Hello"}],"nextCursor":"..."}
 ```
 
-**When to Use REST:**
-*   Public-facing APIs consumed by third-party developers (GitHub, Stripe, Twitter all use REST).
-*   Standard CRUD applications (e-commerce, content management).
-*   When HTTP caching is important (GET responses can be cached by browsers, CDNs, and proxies automatically).
+A create request might look like this:
 
-**Trade-offs:**
-*   **Over-fetching**: `GET /api/users/123` might return 50 fields when the client only needs `name` and `avatar`.
-*   **Under-fetching**: To display a user's profile page, the client may need to make 3 separate requests: `GET /users/123`, `GET /users/123/posts`, `GET /users/123/followers`.
+```http
+POST /api/v1/posts
+Content-Type: application/json
 
----
+{"title":"New post","content":"..."}
+```
 
-### 2. GraphQL
+The server can return `201 Created`, a representation of the new post, and/or a `Location` header identifying it.
 
-GraphQL, developed by Facebook in 2012, solves the over-fetching and under-fetching problems of REST. Instead of the server deciding what data to return, **the client specifies exactly what it needs** in a single request.
+**When REST fits:** resource-oriented products, public integrations, and APIs that benefit from standard HTTP semantics and tooling. HTTP caches can store eligible responses when cache headers and request semantics allow it; caching is not automatic for every response.
 
-**Core Principles:**
-*   **Single endpoint**: All requests go to `POST /graphql`.
-*   **Client-defined queries**: The client sends a query describing the exact shape of the data it needs.
-*   **Strongly typed schema**: The server publishes a schema that describes all available data types and operations.
+**Trade-offs and decisions:** resource boundaries and endpoint shapes are straightforward to inspect, but a fixed response may include fields a client does not need (**over-fetching**) or require several requests to assemble a screen (**under-fetching**). Consider whether a small number of purpose-built endpoints or an aggregation layer solves this more simply than adopting another API paradigm.
 
-**Example: Fetching a User Profile in GraphQL**
+## GraphQL: client-selected fields
+
+**GraphQL** is a typed API query language and runtime. The server defines a schema of types and operations; the client requests fields from that schema. It is often exposed at one endpoint, but a single endpoint is a convention, not the defining feature.
 
 ```graphql
-# Client sends this query:
 query {
   user(id: "123") {
     name
     avatar
-    posts(limit: 5) {
+    posts(first: 5) {
       title
       createdAt
     }
-    followersCount
   }
 }
 ```
 
-```json
-// Server responds with EXACTLY the requested shape:
-{
-  "data": {
-    "user": {
-      "name": "Alice",
-      "avatar": "https://cdn.example.com/alice.jpg",
-      "posts": [
-        { "title": "Hello World", "createdAt": "2024-01-15" },
-        { "title": "GraphQL is great", "createdAt": "2024-02-01" }
-      ],
-      "followersCount": 1024
-    }
-  }
-}
-```
+The response follows the requested selection, but may also contain partial `data` alongside an `errors` array if some fields fail. Requesting nested fields in one query does not guarantee one database query or one network hop inside the server: field resolvers decide how data is fetched.
 
-Notice how a single request returned data that would have required 3 separate REST calls. The response contains no extra fields — only what was requested.
+**When GraphQL fits:** several client types need different combinations of data, or a frontend needs to aggregate related data behind one client-facing contract. It can also sit in front of existing services as a **Backend for Frontend (BFF)**—a layer tailored to a client experience.
 
-**When to Use GraphQL:**
-*   Complex frontend applications with diverse data requirements (e.g., Facebook, Shopify).
-*   When multiple client types (mobile app, web, smartwatch) need different data shapes from the same backend.
-*   As a **Backend-for-Frontend (BFF)** aggregation layer sitting in front of REST microservices.
+**Trade-offs and failure modes:** clients gain flexibility, but the server must control query depth and cost so an expensive nested query cannot consume disproportionate resources. Resolver implementations can create the **N+1 problem**: resolving a list and then fetching related data once per item. Batching and request-scoped caching can reduce those repeated lookups. GraphQL can use HTTP caching, persisted queries, or application caches, but caching is less straightforward than caching a conventional `GET` by URL, especially when many query bodies are sent by `POST`.
 
-**Trade-offs:**
-*   **No native HTTP caching**: Since all queries go to `POST /graphql`, CDNs and browsers cannot cache responses using standard HTTP caching headers.
-*   **Security complexity**: Malicious clients can craft deeply nested queries (e.g., `user.posts.comments.author.posts.comments...`) that exhaust server resources. You must implement **query depth limiting** and **query cost analysis**.
-*   **Backend complexity**: Resolvers (the functions that fetch data for each field) can lead to the **N+1 query problem** if not carefully optimized with tools like DataLoader.
+## gRPC: typed remote procedures
 
----
-
-### 3. gRPC (Google Remote Procedure Call)
-
-gRPC is a high-performance, binary protocol designed for **internal service-to-service communication** in microservice architectures. Instead of resources and queries, gRPC models APIs as **remote function calls**.
-
-**Core Principles:**
-*   **Protocol Buffers (Protobuf)**: Data is serialized in a compact binary format, not JSON. This is significantly smaller and faster to parse.
-*   **HTTP/2**: gRPC runs on HTTP/2, enabling multiplexing (multiple requests over a single TCP connection), header compression, and bi-directional streaming.
-*   **Contract-first development**: You define your API in a `.proto` file, and the gRPC toolchain generates type-safe client and server code in any language.
-
-**Example: Defining a gRPC Service**
+**gRPC** is a remote procedure call (RPC) framework: a client invokes a named operation on a remote service. It commonly uses **Protocol Buffers (Protobuf)**, a schema-based binary encoding, and HTTP/2. Protobuf schemas can generate client and server code for supported languages.
 
 ```protobuf
-// user_service.proto
-
 syntax = "proto3";
 
 service UserService {
-  // Unary RPC: Simple request-response
   rpc GetUser (GetUserRequest) returns (UserResponse);
-
-  // Server Streaming: Server sends a stream of responses
   rpc ListUsers (ListUsersRequest) returns (stream UserResponse);
 }
 
-message GetUserRequest {
-  string user_id = 1;
-}
-
+message GetUserRequest { string user_id = 1; }
+message ListUsersRequest { int32 page_size = 1; }
 message UserResponse {
   string user_id = 1;
   string name = 2;
-  string email = 3;
 }
 ```
 
-From this `.proto` file, gRPC auto-generates client and server stubs in Python, Go, Java, TypeScript, etc. The developer simply implements the `GetUser` function on the server and calls `client.GetUser(request)` on the client.
+The `stream` response lets the server send multiple messages over one call. gRPC supports unary calls, server streaming, client streaming, and bidirectional streaming. Streaming still needs explicit decisions about flow control, deadlines, cancellation, and reconnect behavior.
 
-**gRPC Streaming Modes:**
+**When gRPC fits:** service-to-service communication where generated contracts, typed messages, or streaming are valuable, especially across teams using different programming languages.
 
-| Mode | Description | Use Case |
-| :--- | :--- | :--- |
-| **Unary** | Client sends one request, server sends one response. | Standard request-response (like REST). |
-| **Server Streaming** | Client sends one request, server sends a stream of responses. | Real-time stock prices, live logs. |
-| **Client Streaming** | Client sends a stream of requests, server sends one response. | Uploading a large file in chunks. |
-| **Bi-directional Streaming** | Both client and server send streams simultaneously. | Real-time chat, multiplayer games. |
+**Trade-offs:** binary payloads are not as easy to inspect manually as JSON, and browser clients generally need a compatible proxy or gRPC-Web support. HTTP/2 and compact serialization can help performance, but do not guarantee lower latency: network conditions, serialization cost, service work, and deployment topology matter. For a public browser API, REST or GraphQL may be simpler.
 
-**When to Use gRPC:**
-*   Internal microservice-to-microservice calls where latency is critical (payment service to fraud detection service).
-*   Systems requiring real-time bi-directional streaming (live dashboards, IoT telemetry).
-*   Polyglot environments where services are written in different languages (Go, Java, Python) and need auto-generated, type-safe clients.
+## Choosing an API style
 
-**Trade-offs:**
-*   **Not browser-friendly**: Browsers cannot natively make gRPC calls. You need a proxy layer (like Envoy with gRPC-Web) to translate.
-*   **Not human-readable**: Binary Protobuf payloads cannot be inspected with `curl` or browser developer tools.
+<Mermaid chart="flowchart TD[nl]
+    A[Start with client needs] --> B{Resource-oriented operations?}[nl]
+    B -->|Yes| C[Consider REST][nl]
+    B -->|No or varied field selections| D{Client-specific data composition?}[nl]
+    D -->|Yes| E[Consider GraphQL][nl]
+    D -->|Typed service calls or streaming| F[Consider gRPC][nl]
+    C --> G[Check caching, compatibility, and ergonomics][nl]
+    E --> H[Plan query-cost controls and resolver efficiency][nl]
+    F --> I[Plan deadlines, observability, and browser access]" />
 
----
+These are choices, not mutually exclusive system-wide commitments. A product might use REST for external integrations, GraphQL for a web client, and gRPC between internal services. Choose based on client needs, operational capability, and the cost of maintaining each interface.
 
-## 2. Choosing the Right Paradigm
-
-<Mermaid chart='flowchart TD[nl]
-    Start["What kind of API do you need?"] -->|"Public, external-facing"| REST["Use REST"][nl]
-    Start -->|"Complex frontend with varied data needs"| GraphQL["Use GraphQL"][nl]
-    Start -->|"Internal microservice-to-microservice"| gRPC["Use gRPC"][nl]
-    REST --> Cache["Leverage HTTP caching"][nl]
-    GraphQL --> BFF["Use as BFF aggregation layer"][nl]
-    gRPC --> Stream["Leverage HTTP/2 streaming"]' />
-
-| Criteria | REST | GraphQL | gRPC |
+| Consideration | REST | GraphQL | gRPC |
 | :--- | :--- | :--- | :--- |
-| **Data Format** | JSON (text) | JSON (text) | Protobuf (binary) |
-| **Transport** | HTTP/1.1 or HTTP/2 | HTTP (POST) | HTTP/2 |
-| **Caching** | Native (HTTP headers) | Complex (no native) | No native |
-| **Best For** | Public APIs, CRUD | Flexible frontends | Fast microservices |
-| **Streaming** | No (needs WebSockets) | Subscriptions | Native (4 modes) |
-| **Code Generation** | Optional (OpenAPI) | Optional | Required (Protobuf) |
+| Contract shape | Resources and HTTP semantics | Typed schema and client selection | Typed service methods and messages |
+| Common encoding | Often JSON | Often JSON | Often Protobuf |
+| Caching | HTTP caching works well for eligible requests | Possible, but often needs deliberate strategy | Usually application-level or intermediary-specific |
+| Streaming | Often separate mechanisms such as WebSockets or server-sent events | Subscriptions need transport support | Streaming is built into the RPC model |
+| Browser ergonomics | Strong | Strong | Usually requires browser-compatible support |
 
-> [!IMPORTANT]
-> In a system design interview, the "correct" answer is almost never "always use X." Demonstrate that you can match the right tool to the right problem. A common production pattern is: **gRPC** between internal services, a **GraphQL BFF** to aggregate data for frontends, and a **REST** API for public third-party integrations.
+## Versioning and compatibility
 
----
+An API evolves as products add capabilities and fix mistakes. The goal is not to version every change; it is to avoid breaking clients that still rely on the existing contract. Adding an optional response field is often compatible, while renaming or removing a field can break consumers. Compatibility depends on client behavior and schema rules, so document and test it.
 
-## 3. API Versioning Strategies
+Common explicit versioning approaches include:
 
-APIs evolve over time. You must support old clients while introducing new features. Breaking an existing client's integration is one of the most costly mistakes in software engineering.
+**URL path:**
 
-### Strategy 1: URL Path Versioning
+```text
+GET /api/v1/users/123
+GET /api/v2/users/123
 ```
-GET /api/v1/users/123   →  Returns { name, email }
-GET /api/v2/users/123   →  Returns { name, email, avatar, bio }
-```
-*   **Pros**: Simple, explicit, easy to route and cache.
-*   **Cons**: The URL changes, which can break bookmarks and requires client-side code updates.
-*   **Used by**: GitHub, Stripe, Twitter.
 
-### Strategy 2: Header Versioning
-```
+Easy to see, route, and test. The version becomes part of the URL.
+
+**Header or media type:**
+
+```http
 GET /api/users/123
-Header: Accept: application/vnd.myapi.v2+json
+Accept: application/vnd.example.user-v2+json
 ```
-*   **Pros**: Clean URLs. The API version is a metadata concern, not a resource identity concern.
-*   **Cons**: Harder to test (can't just paste a URL in a browser). Caching proxies need to be configured to vary by header.
 
-### Strategy 3: Query Parameter Versioning
-```
+Keeps the resource URL stable, but clients and caches must account for the version header (for HTTP caches, typically with an appropriate `Vary` policy).
+
+**Query parameter:**
+
+```text
 GET /api/users/123?version=2
 ```
-*   **Pros**: Easy to add to existing requests.
-*   **Cons**: Can pollute URLs and make caching more complex.
 
-> [!TIP]
-> **URL Path Versioning** (`/v1/`, `/v2/`) is the industry default. It is the simplest to implement, test, and document. Start with this unless you have a strong reason not to.
+Explicit and easy to test, though it adds a parameter and must be handled consistently by caches.
 
----
+No strategy is universally best. Prefer additive changes where possible, publish deprecation timelines, observe which clients still use old behavior, and remove old versions only when the compatibility plan permits it.
 
-## 4. Pagination Patterns
+## Pagination for growing collections
 
-Any API endpoint that returns a list of items **must** implement pagination. Without it, a query that returns 10 million rows will exhaust server memory and crash the client.
+**Pagination** divides a large collection into bounded responses. It limits work and response size, but clients should still handle empty pages, changing data, and errors. A `limit` or `page_size` should have a server-enforced maximum.
 
-### 1. Offset-Based Pagination
+### Offset pagination
+
+```text
+GET /api/posts?limit=20&offset=40
 ```
-GET /api/posts?page=3&limit=20
-```
-The server skips `(page - 1) * limit` rows and returns the next `limit` rows.
 
-*   **Pros**: Simple to implement. Allows random access to any page.
-*   **Cons**: **Performance degrades on large datasets**. `OFFSET 1000000` in SQL forces the database to scan and discard 1 million rows before returning results. Also, if a new item is inserted while the user is paginating, items can shift and be duplicated or skipped.
+The server skips a number of rows and returns the next batch. This is simple and supports jumping to a page. Large offsets can become costly depending on the database and query plan. Inserts or deletes before the current offset can also shift results, causing duplicates or omissions across page requests.
 
-### 2. Cursor-Based Pagination (Recommended)
-```
-GET /api/posts?cursor=eyJpZCI6IDQyfQ==&limit=20
-```
-The `cursor` is an opaque, encoded pointer (usually the last item's ID or timestamp) to the position in the dataset. The server queries items *after* the cursor.
+### Cursor pagination
+
+A **cursor** is an opaque token representing a position in an ordered result set. For example, a server might encode the last seen `(created_at, id)` pair and query strictly after it:
 
 ```sql
--- Instead of OFFSET (slow):
-SELECT * FROM posts ORDER BY id LIMIT 20 OFFSET 1000000;
-
--- Use a cursor (fast):
-SELECT * FROM posts WHERE id > 42 ORDER BY id LIMIT 20;
+SELECT id, title, created_at
+FROM posts
+WHERE (created_at, id) < (:last_created_at, :last_id)
+ORDER BY created_at DESC, id DESC
+LIMIT 20;
 ```
 
-*   **Pros**: Consistent performance regardless of dataset size ($O(\log N)$ with an index). No duplicated or skipped items during concurrent inserts.
-*   **Cons**: Cannot jump to an arbitrary page (no "Go to page 50" feature).
-*   **Used by**: Twitter, Facebook, Slack, Stripe.
+The unique tie-breaker (`id`) makes the order deterministic when timestamps match. With a suitable index and compatible query plan, keyset pagination can avoid scanning many skipped rows. It is not automatically constant-time or immune to changes: updates to sort keys, deletions, and the chosen consistency model affect what clients observe. Cursor pages do not naturally support jumping to an arbitrary page number.
 
----
+Use offset pagination for small, relatively stable lists where page navigation matters; use cursors for large or frequently changing feeds where sequential traversal is the main task. Return a `nextCursor` or equivalent and treat opaque cursors as tokens, not values clients should construct.
 
-## 5. Idempotency in API Design
+## Idempotency and safe retries
 
-**Idempotency** means that making the same request multiple times produces the same result as making it once. This is critical in distributed systems where network failures can cause retries.
+An operation is **idempotent** if repeating the same operation has the same intended effect as performing it once. This matters because a timeout does not tell the client whether the server completed the request. Retrying a non-idempotent operation blindly can duplicate work.
 
-| HTTP Method | Idempotent? | Explanation |
+| Method | Typical HTTP semantics | Practical caveat |
 | :--- | :--- | :--- |
-| `GET` | Yes | Reading data multiple times doesn't change it. |
-| `PUT` | Yes | Replacing a resource with the same data is the same every time. |
-| `DELETE` | Yes | Deleting a resource that's already deleted returns the same result. |
-| `POST` | **No** | Creating a new resource twice creates two resources. |
-| `PATCH` | **It depends** | `SET balance = 100` is idempotent. `INCREMENT balance BY 10` is not. |
+| `GET` | Safe and idempotent | A badly designed handler may still cause side effects; avoid that. |
+| `PUT` | Idempotent replacement | Repeating the same representation should leave the resource in the same state. |
+| `DELETE` | Idempotent effect | A later response may differ (for example, `404`), although the resource remains absent. |
+| `POST` | Not generally idempotent | Repeating creation may create duplicates unless the API prevents them. |
+| `PATCH` | Depends on the patch operation | Setting a field can be idempotent; incrementing a counter is not. |
 
-### Making Non-Idempotent Operations Safe
+For a payment or other operation where duplicate execution is costly, clients can send an **idempotency key**—a unique token for one logical attempt. The server must make claiming the key and recording the outcome safe under concurrent requests, typically with a durable store and a uniqueness constraint or atomic operation. It should bind the key to the relevant account and request parameters, retain it for a documented period, and return the original outcome for a matching retry. Reusing the same key with a different request should be rejected.
 
-For critical `POST` operations (like charging a credit card), use an **Idempotency Key**:
+A simplified flow:
 
-```typescript
-// Client sends a unique key with the request:
-POST /api/payments
-Headers: { "Idempotency-Key": "a1b2c3d4-uuid" }
-Body: { "amount": 50.00, "currency": "USD" }
+1. Client sends `POST /api/payments` with `Idempotency-Key: 8d2...`.
+2. Server atomically claims the key, associates it with the request, and records processing state.
+3. Server performs the payment and persists the result with the key.
+4. A retry with the same key and request receives the recorded result instead of initiating another payment.
 
-// Server logic:
-async function processPayment(req: Request) {
-    const key = req.headers["Idempotency-Key"];
+A cache-only check followed by a separate charge and cache write is not sufficient: two concurrent requests can both pass the check, or the process can crash after charging but before recording the result. For external payment providers, use their idempotency support where available and reconcile ambiguous outcomes rather than assuming a timeout means failure.
 
-    // 1. Check if this key was already processed
-    const existing = await redis.get(`idempotency:${key}`);
-    if (existing) {
-        return JSON.parse(existing); // Return the cached response
-    }
+## HTTP status codes and errors
 
-    // 2. Process the payment (only happens once)
-    const result = await chargeCard(req.body);
+Status codes communicate the broad result to clients and intermediaries. Include a stable, useful error body as well; do not expose stack traces or sensitive internals.
 
-    // 3. Cache the response for future retries
-    await redis.setex(`idempotency:${key}`, 86400, JSON.stringify(result));
-
-    return result;
-}
-```
-
-If the client's network drops after sending the payment request, it can safely retry with the same Idempotency Key. The server recognizes the duplicate and returns the original response without charging the card again.
-
----
-
-## 6. HTTP Status Codes: Speaking the Language
-
-A well-designed API communicates intent clearly through HTTP status codes:
-
-| Code | Meaning | When to Use |
+| Code | Meaning | Typical use |
 | :--- | :--- | :--- |
-| `200 OK` | Success | Successful GET, PUT, PATCH, DELETE. |
-| `201 Created` | Resource created | Successful POST that creates a new resource. |
-| `204 No Content` | Success, no body | Successful DELETE. |
-| `400 Bad Request` | Client error | Invalid request body, missing required fields. |
-| `401 Unauthorized` | Not authenticated | No valid authentication token provided. |
-| `403 Forbidden` | Not authorized | Authenticated but lacks permission for this action. |
-| `404 Not Found` | Resource doesn't exist | The requested URL or resource ID is invalid. |
-| `409 Conflict` | State conflict | Trying to create a resource that already exists. |
-| `429 Too Many Requests` | Rate limited | Client has exceeded the allowed request rate. |
-| `500 Internal Server Error` | Server failure | Unhandled exception on the server. |
-| `503 Service Unavailable` | Temporarily down | Server is overloaded or undergoing maintenance. |
+| `200 OK` | Successful response | Read or update with a response body |
+| `201 Created` | Resource created | Include the created resource or its location when useful |
+| `204 No Content` | Success without a body | Delete or update with no representation returned |
+| `400 Bad Request` | Invalid request | Malformed syntax or invalid input |
+| `401 Unauthorized` | Authentication required or failed | Missing or invalid credentials |
+| `403 Forbidden` | Request understood, access denied | Authenticated caller lacks permission |
+| `404 Not Found` | Resource or route not found | Missing resource (sometimes used to avoid revealing its existence) |
+| `409 Conflict` | Conflict with current state | Duplicate or incompatible state transition |
+| `429 Too Many Requests` | Rate limit reached | Consider returning `Retry-After` when appropriate |
+| `500 Internal Server Error` | Unexpected server failure | Do not imply the client can fix the problem |
+| `503 Service Unavailable` | Temporarily unable to serve | Overload or maintenance; a retry policy may apply |
 
-> [!TIP]
-> A common anti-pattern is returning `200 OK` with an error message in the body (e.g., `{ "status": "error", "message": "User not found" }`). This breaks standard HTTP tooling. Use the correct status code (`404`) and include details in the body.
+Use the status code that matches the API contract rather than returning `200 OK` for every outcome. Clients should distinguish retryable failures from permanent validation or authorization errors, and use bounded retries with backoff to avoid amplifying an outage.

@@ -6,145 +6,86 @@ order: 8
 category: Building Blocks
 ---
 
-# Message Queues & Event Streaming
+# Message Queues and Event Streams
 
-In monolithic applications, services communicate via in-memory function calls. In distributed architectures, services communicate via synchronous network calls (HTTP/gRPC) or asynchronously via a **Message Queue (MQ)** or **Event Stream**. Message queues decouple services, smooth traffic spikes, and improve system availability by allowing producers to send messages without waiting for consumers to process them.
+A **message** is a small record of work or something that happened. A **producer** sends messages; a **consumer** handles them; and a **broker** is the service that stores and routes messages between the two.
 
----
+Without a broker, one service may call another directly over a network and wait for its reply. With asynchronous messaging, the producer can hand off work and continue. This can absorb short traffic spikes and let services evolve independently, but it does not make work instantaneous or remove the need to handle failures.
 
-## 1. Core Messaging Patterns
+## Choose a delivery pattern
 
-How messages are routed from producers to consumers determines your system architecture:
+### Work queue: one worker handles each task
 
-### 1. Point-to-Point (Queue-centric)
-A producer sends a message to a specific queue. Only one consumer receives and processes that message. Once processed and acknowledged, the message is deleted from the queue.
+A work queue distributes each task to one of its competing consumers. After a consumer finishes, it acknowledges the message; the broker can then remove it. If a worker fails before acknowledging, the task may be delivered again. This pattern suits background jobs such as sending a verification email or generating a video thumbnail.
 
-<Mermaid chart='flowchart LR[nl]
-    Producer["Producer App"] -->|"1. Send Message"| Queue["Message Queue"][nl]
-    Queue -->|"2. Consume (Exclusively)"| Consumer1["Consumer App A"][nl]
-    Queue -.->|Inactive| Consumer2["Consumer App B"]' />
+<Mermaid chart="flowchart LR[nl]
+    Producer[\"Producer\"] --> Queue[\"Work queue\"][nl]
+    Queue --> WorkerA[\"Worker A\"][nl]
+    Queue -.\"another available worker\".-> WorkerB[\"Worker B\"]" />
 
-*   **Best For**: Task distribution, work queues, background job processing (e.g., sending verification emails, processing video uploads).
+### Publish-subscribe: several independent readers
 
-### 2. Publish-Subscribe (Pub/Sub - Topic-centric)
-Producers publish messages to a **Topic**. Multiple consumers subscribe to that topic. The message broker duplicates the message and sends it to all active subscribers.
+In **publish-subscribe** (often shortened to **pub/sub**), a producer publishes an event to a **topic**, a named stream or category of messages. Separate subscriptions can each receive a copy, so inventory, email, and analytics services can react independently to an `OrderCreated` event. Exactly how long messages are retained and whether inactive subscribers can catch up depends on the broker and subscription configuration.
 
-<Mermaid chart='flowchart TD[nl]
-    Publisher["Publisher App"] -->|Publish event| Topic["Topic: Order Created"][nl]
-    Topic --> SubscriberA["Subscriber A (Inventory Service)"][nl]
-    Topic --> SubscriberB["Subscriber B (Email Service)"][nl]
-    Topic --> SubscriberC["Subscriber C (Analytics Service)"]' />
+<Mermaid chart="flowchart LR[nl]
+    Producer[\"Order service\"] --> Topic[\"Order-created topic\"][nl]
+    Topic --> Inventory[\"Inventory subscription\"][nl]
+    Topic --> Email[\"Email subscription\"][nl]
+    Topic --> Analytics[\"Analytics subscription\"]" />
 
-*   **Best For**: Event-driven architectures (e.g., notifying inventory, shipping, and email services when an order is completed).
+Some brokers also use an **exchange**: a routing component that directs a published message to queues using rules such as a routing key. For example, `payment.completed` can route to a payment queue while `shipping.requested` goes to a shipping queue. This is flexible routing, not necessarily the same thing as a durable event log.
 
-### 3. Fan-out / Exchange Routing (RabbitMQ style)
-Producers send messages to an **Exchange**. The exchange routes the message to multiple queues based on binding rules (routing keys, wildcards).
+## Queues and event logs
 
-<Mermaid chart='flowchart LR[nl]
-    Prod["Producer"] --> Exchange["Exchange"][nl]
-    Exchange -->|Binding Key: payment.*| QueueA["Payment Queue"] --> ConsumerA["Payment Service"][nl]
-    Exchange -->|Binding Key: shipping.*| QueueB["Shipping Queue"] --> ConsumerB["Shipping Service"]' />
+These are useful mental models, not rigid product categories. Products offer overlapping features, and the right choice depends on retention, routing, ordering, throughput, and operational needs.
 
----
+### Broker-managed work queues
 
-## 2. Broker-based vs. Log-based Architectures
+Systems such as RabbitMQ commonly route messages to queues and track delivery and acknowledgement state. A consumer acknowledges a message when it has completed its work; unacknowledged work can be retried or returned to a queue, according to configuration. Exchanges and bindings support flexible routing, and queues are useful for distributing tasks among workers.
 
-Choosing the right messaging technology requires understanding the two architectural models:
+The broker manages per-message delivery state, which can add coordination and resource costs, especially at high scale. Throughput and latency depend on message size, persistence settings, topology, hardware, and workload—not on the product name alone. Push delivery is common, though clients may control prefetch and flow.
 
-### 1. Traditional Message Brokers (e.g., RabbitMQ, ActiveMQ)
-Uses a **"Smart Broker, Dumb Consumer"** design. The broker manages message states, routes messages dynamically using exchanges, tracks consumer acknowledgments, and deletes messages once consumed.
-*   **Mechanism**: Push-based delivery. The broker pushes messages to consumers.
-*   **Pros**: Flexible routing, individual message acknowledgments, low latency.
-*   **Cons**: Scaling is limited because keeping track of individual message state across clustered queues consumes significant memory and CPU.
+### Partitioned event logs
 
----
+Systems such as Kafka store records in an ordered, append-only **log**. A log is split into **partitions**, which are independent ordered sequences. Producers append records; consumers read them and track an **offset**, the position they have reached in a partition. Records are retained according to time- or size-based policy rather than being deleted just because one consumer read them.
 
-### 2. Log-Structured Streamers (e.g., Apache Kafka, Pulsar)
-Uses a **"Dumb Broker, Smart Consumer"** design. The broker acts as an append-only log of events written to disk. The broker does not track consumer state or delete messages upon consumption. Instead, messages remain in the partition until a retention policy expires (e.g., 7 days).
+<Mermaid chart="flowchart LR[nl]
+    Producer[\"Producer\"] --> Topic[\"Topic: partitioned log\"][nl]
+    Topic --> P0[\"Partition 0\"][nl]
+    Topic --> P1[\"Partition 1\"][nl]
+    P0 --> C1[\"Consumer group: worker 1\"][nl]
+    P1 --> C2[\"Consumer group: worker 2\"]" />
 
-<Mermaid chart='flowchart TD[nl]
-    subgraph Topic["Kafka Topic (Partitioned Log)"][nl]
-        P0["Partition 0[br](Msg 0, Msg 1, Msg 2)"][nl]
-        P1["Partition 1[br](Msg 0, Msg 1)"][nl]
-        P2["Partition 2[br](Msg 0, Msg 1, Msg 2, Msg 3)"][nl]
-    end[nl]
-[nl]
-    Producer["Producer"] -->|Publish with hash key| Topic[nl]
-[nl]
-    subgraph CG1["Consumer Group A[br](Share the partitions - scaled reads)"][nl]
-        C1["Consumer 1"] --- P0[nl]
-        C2["Consumer 2"] --- P1[nl]
-        C2 --- P2[nl]
-    end' />
+A **consumer group** is a set of consumers that share the work of reading a topic; within a group, a partition is generally assigned to one consumer at a time. A different group gets its own progress and can read the same retained records independently. More partitions can enable more parallelism, but introduce operational overhead and do not guarantee a proportional speedup. Ordering is typically guaranteed within a partition, not across the whole topic. Choosing a stable key (such as `orderId`) can keep related records on the same partition.
 
-*   **Offsets**: Consumers track their own progress using a pointer called an **offset**. Multiple consumers can read the same partition at different speeds or replay the entire log by resetting their offset.
-*   **Mechanism**: Pull-based delivery. Consumers pull batches of messages from the broker.
-*   **Pros**: Massive throughput (millions of writes/sec), event replayability, horizontal scaling via partitioning.
-*   **Cons**: No complex routing; consumers must handle their own concurrency and message filtering.
+Log-based systems are useful when multiple applications need to read the same events, when replaying retained history matters, or when partitioned throughput fits the workload. They require consumers to manage offsets, filtering, and processing concurrency. A consumer can replay only while the required records remain available under retention policy.
 
----
+## Delivery, acknowledgements, and duplicates
 
-## 3. Distributed Delivery Guarantees
+A delivery guarantee describes what can happen when components fail. It is not by itself a guarantee that a business operation happens exactly once.
 
-In distributed systems, network packets can fail, leading to different delivery guarantee options:
+- **At-most-once**: a message is delivered zero or one time. Acknowledging before processing (or not retrying failures) avoids redelivery but can lose work if the consumer fails at the wrong moment.
+- **At-least-once**: the broker retries until it receives an acknowledgement, subject to its configuration and failure limits. A crash after completing work but before acknowledging can cause the same message to be delivered again. Consumers must tolerate duplicates.
+- **Effectively-once processing**: duplicates do not cause duplicate business effects because processing is made idempotent or coordinated transactionally. End-to-end exactly-once behavior is specific to a system and its boundaries; a broker's delivery setting alone cannot make an external database update or payment happen once.
 
-1.  **At-Most-Once**: Messages are sent with fire-and-forget. If the network drops or the consumer crashes before committing to the database, the message is lost.
-    *   *Mechanism*: Consumer acknowledges the message immediately upon receipt, *before* processing it.
-2.  **At-Least-Once (Default)**: Messages are guaranteed to be delivered, but duplicates may occur.
-    *   *Mechanism*: Consumer only acknowledges the message *after* successfully committing the processed data to the database. If the consumer crashes mid-process, the broker redelivers the message.
-3.  **Exactly-Once**: The message is processed exactly once, with zero duplicates and zero loss.
-    *   *Mechanism*: Requires transactional coordination between the message broker and database, or designing **Idempotent Consumers**.
+A common sequence is: receive message, update a database, then acknowledge. If the update succeeds but the acknowledgement is lost, the broker can redeliver. If you acknowledge first and the process crashes before the update, the work can be lost. Design the consumer and its storage boundary around this failure window.
 
----
+### Make handling idempotent
 
-## 4. Designing Idempotent Consumers
+An operation is **idempotent** when repeating it with the same input has the same effect as doing it once. Give each logical operation a stable identifier, then record that identifier atomically with the business change. For example, a payments table can enforce a unique constraint on `idempotency_key`; a database transaction checks/inserts the key and records the payment together. On a duplicate, return the prior result rather than charging again.
 
-Since achieving "Exactly-Once" over the network is physically impossible, system designers build for **At-Least-Once** and ensure that processing the same message multiple times has no side effects.
+A separate cache check followed by a database write is not sufficient on its own: the consumer can crash between those steps, two workers can race, or the cache entry can expire while a message is still redeliverable. Use a durable uniqueness constraint or transaction at the system that owns the side effect. For external payment providers, pass their idempotency key when supported and reconcile uncertain outcomes. Keep deduplication records for at least as long as duplicates can reasonably reappear.
 
-### Using Idempotency Keys
-Producers attach a unique `idempotency_key` (e.g., a UUID) to every message.
+## Retries and dead-letter queues
 
-```typescript
-interface MessagePayload {
-    idempotencyKey: string; // UUID
-    userId: string;
-    amount: number;
-}
+Some failures are temporary, such as a brief database outage; others are permanent, such as a message that fails validation. Retrying a permanent failure forever wastes capacity and can block progress. A **dead-letter queue** (DLQ) is a separate destination for messages that exceeded a retry limit or otherwise could not be processed.
 
-async function processPayment(message: MessagePayload) {
-    // 1. Check if the key already exists in a fast distributed cache (Redis)
-    const alreadyProcessed = await redis.set(
-        `processed_payment:${message.idempotencyKey}`,
-        "success",
-        "EX", 86400, // Expire after 24 hours
-        "NX" // Only write if key does NOT exist
-    );
+<Mermaid chart="flowchart LR[nl]
+    Main[\"Main queue\"] --> Consumer[\"Consumer\"][nl]
+    Consumer -->|\"temporary failure: delayed retry\"| Main[nl]
+    Consumer -->|\"retry limit exceeded\"| DLQ[\"Dead-letter queue\"][nl]
+    DLQ --> Inspect[\"Inspect, alert, repair, then selectively replay\"]" />
 
-    if (!alreadyProcessed) {
-        console.log("Duplicate message detected. Skipping processing.");
-        return; // Skip duplicate message
-    }
+Use bounded retries with **exponential backoff** (increasing delay between attempts), often with jitter (a small random variation) so many clients do not retry simultaneously. Distinguish retryable errors from permanent ones where possible. A DLQ does not fix the underlying fault: monitor its size and age, retain enough context to diagnose failures, and define who can repair and replay messages safely. Replaying can repeat side effects, so consumers still need idempotency.
 
-    // 2. Perform the critical action (e.g., charge credit card)
-    await db.transactions.create({
-        idempotencyKey: message.idempotencyKey,
-        userId: message.userId,
-        amount: message.amount
-    });
-}
-```
-
----
-
-## 5. Handling Failures: Dead Letter Queues (DLQ)
-
-When a consumer encounters a malformed or unprocessable message (e.g., parsing error), retrying indefinitely will block the queue. We handle this using a **Dead Letter Queue (DLQ)**.
-
-<Mermaid chart='flowchart LR[nl]
-    Queue["Main Job Queue"] -->|"1. Fetch Message"| Consumer["Consumer App"][nl]
-    Consumer -->|"2. Processing Fails (3 retries)"| DLQ["Dead Letter Queue (DLQ)"][nl]
-    DLQ -->|"3. Alert / Inspect"| Engineer["Developer Dashboard"]' />
-
-1.  **Retry with Exponential Backoff**: If a transient database timeout occurs, return the message to the queue and retry, increasing the wait time with each attempt.
-2.  **Move to DLQ**: If a message fails after a set number of retries (e.g., 3), the consumer sends it to the DLQ and acknowledges it on the main queue. This unblocks the queue, allowing other messages to proceed.
-3.  **Manual Inspection**: Engineers monitor the DLQ, fix the root cause (e.g., updating database schemas or fixing software bugs), and replay the DLQ messages.
+Also consider message ordering and poison messages (a message that repeatedly fails): a retry policy that blocks a whole ordered partition may delay unrelated work. The appropriate behavior—retry in place, pause a partition, or route aside—depends on whether preserving order is more important than continued progress.

@@ -8,267 +8,48 @@ category: Building Blocks
 
 # Consistent Hashing
 
-When you distribute data across multiple servers (e.g., sharding a database or routing requests to cache nodes), you need a way to decide which server handles which piece of data. The naive approach — `server = hash(key) % N` — fails catastrophically when you add or remove servers. **Consistent Hashing** solves this problem elegantly.
+When data or requests are spread across several machines, the system needs a repeatable rule for choosing a machine for each key. A **key** is an identifier such as `user:alice` or a cache URL. **Consistent hashing** is a way to make that assignment change gradually when the set of machines changes, rather than remapping nearly everything.
 
----
+It helps with routing and rebalancing; it does not itself copy data, detect failed machines, or guarantee even load. Those are separate design concerns.
 
-## 1. The Problem with Simple Hashing
+## Why modulo hashing causes churn
 
-### The Naive Approach: Modulo Hashing
+A common starting rule is `server = hash(key) % N`, where `N` is the number of servers. It is simple and can distribute keys reasonably when the hash is good and the server count stays fixed. But changing `N` changes the result for most keys.
 
-Suppose you have 4 cache servers and you route requests using:
+For example, if a key hashes to `78`, then `78 % 4 = 2`, while `78 % 5 = 3`. With uniformly distributed hashes, changing from four servers to five remaps roughly four-fifths of keys—not necessarily every key. In a cache, that can create a surge of misses; in a database, it can require substantial data movement. The exact impact depends on the key distribution and the system's migration strategy.
 
-```
-server_index = hash(key) % 4
-```
+## How the hash ring assigns keys
 
-| Key | hash(key) | hash(key) % 4 | Server |
-| :--- | :--- | :--- | :--- |
-| `user:alice` | 78 | 2 | Server 2 |
-| `user:bob` | 31 | 3 | Server 3 |
-| `user:charlie` | 52 | 0 | Server 0 |
-| `user:diana` | 19 | 3 | Server 3 |
+A hash function maps an identifier to a number in a fixed range. Consistent hashing treats that range as a circle called a **hash ring**. Both server identifiers and data keys are hashed onto the ring. Starting at a key's position, move clockwise to the first server position: that server owns the key. If the search passes the end of the range, it wraps to the beginning.
 
-This works perfectly — until a server dies or you add a new one.
+<Mermaid chart='flowchart LR[nl] K["Key at 70"] -->|"clockwise to first server"| B["Server B at 150"]; C["Server C at 250"] --- A["Server A at 350"]; A --- B; B --- C' />
 
-### What Happens When You Add a Server (Modulo)?
+The numbers above are illustrative positions, not real hash outputs. A real ring is one-dimensional and circular; the diagram is only a compact view of the assignment rule.
 
-If you add a 5th server, the formula changes to `hash(key) % 5`:
+When a server is added, only keys in the arc immediately preceding its position move to it; other assignments remain the same, assuming the other ring positions are unchanged. When a server is removed, the keys it owned move to the next server clockwise. With well-distributed positions and equal-capacity servers, adding one server to a cluster of `N` servers moves about `1/(N+1)` of keys on average; removing one typically moves about `1/N`. These are expected proportions, not guarantees for a particular ring or workload.
 
-| Key | hash(key) | Old: % 4 | New: % 5 | Moved? |
-| :--- | :--- | :--- | :--- | :--- |
-| `user:alice` | 78 | 2 | 3 | Yes |
-| `user:bob` | 31 | 3 | 1 | Yes |
-| `user:charlie` | 52 | 0 | 2 | Yes |
-| `user:diana` | 19 | 3 | 4 | Yes |
+## Virtual nodes smooth uneven placement
 
-**Every single key moved to a different server.** In a cache system, this means every cached value becomes a cache miss simultaneously — causing a **cache avalanche** that crushes your database. In a sharded database, it means massive data migration across all nodes.
+With only one ring position per physical server, random placement can leave some servers owning much larger arcs than others. This is **placement imbalance**. It can mean uneven storage and request volume, even when keys themselves are uniformly distributed.
 
-The problem is clear: adding or removing 1 server causes $\sim N/N$ (nearly 100%) of all keys to be reassigned. We need a scheme where adding a server only moves $\sim K/N$ keys (where $K$ is the total number of keys and $N$ is the number of servers).
+A **virtual node** ( vnode) is an additional ring position associated with a physical server. A server can be represented by identifiers such as `cache-1#0`, `cache-1#1`, and so on. Keys are assigned to virtual positions as usual, then the position's owner identifies the physical machine. More positions generally reduce random imbalance; they do not remove skew caused by unusually popular keys or uneven key sizes.
 
----
+Virtual nodes also support unequal capacity: a machine can own more positions when it is able to handle a larger share. On removal, that machine's ranges are redistributed across multiple surviving machines rather than all landing on one neighbor. More vnodes increase routing metadata and can increase operational and rebalancing work, so their count is a configuration choice, not a universal default. Capacity weighting and real workload measurements matter.
 
-## 2. The Hash Ring
+## Replication is a separate policy
 
-Consistent hashing arranges both **servers** and **keys** on a circular number line (the "Hash Ring"). The ring represents the full output range of a hash function (e.g., 0 to $2^{32} - 1$).
+A hash ring can help choose replica destinations, but the ring alone does not provide replication or consistency. A typical policy starts at the key's owner and walks clockwise to select enough distinct physical machines for the configured **replication factor** (the number of copies). If multiple virtual positions belong to the same machine, they should not be counted as separate copies. Placement policies may also skip candidates in the same rack or availability zone to reduce correlated failure risk.
 
-### How It Works
+A replica count alone does not say how many copies must acknowledge a read or write. **Quorum** claims require explicit assumptions about read and write acknowledgement counts, failure model, replica placement, and conflict-resolution protocol. For example, in a simplified system with `R` read acknowledgements and `W` write acknowledgements among `N` replicas, `R + W > N` makes the acknowledgement sets overlap, but that overlap by itself is not a complete guarantee of linearizable reads or writes.
 
-1.  **Hash each server** onto the ring using its identifier (e.g., IP address or hostname).
-2.  **Hash each key** onto the ring.
-3.  To find which server handles a key, **walk clockwise** from the key's position on the ring until you reach the first server.
+## Where it fits—and where it does not
 
-<Mermaid chart='flowchart TD[nl]
-    subgraph Ring["Hash Ring (0 to 2^32)"][nl]
-        A["Server A[br](Position: 50)"] --- B["Server B[br](Position: 150)"][nl]
-        B --- C["Server C[br](Position: 250)"][nl]
-        C --- A[nl]
-    end[nl]
-[nl]
-    K1["Key 1 (Hash: 70)"] -->|"Walk clockwise"| B[nl]
-    K2["Key 2 (Hash: 200)"] -->|"Walk clockwise"| C[nl]
-    K3["Key 3 (Hash: 300)"] -->|"Walk clockwise"| A' />
+Consistent hashing is useful when membership changes and minimizing reassignment is valuable: distributed caches, partitioned key-value stores, and request routing are common settings. Some databases use ring/token-based partitioning or related placement schemes, but implementations differ; do not assume every service with a key-value interface uses this exact algorithm. CDN routing may also consider geography, health, and load rather than relying on a hash ring alone.
 
-In this example:
-*   **Key 1** (position 70) walks clockwise and hits **Server B** (position 150).
-*   **Key 2** (position 200) walks clockwise and hits **Server C** (position 250).
-*   **Key 3** (position 300) wraps around the ring and hits **Server A** (position 50).
+The technique is most natural when keys can be assigned independently. It does not solve a hot key: if one key receives a large fraction of traffic, its owner can still be overloaded. Possible responses include caching, replication for reads, splitting the key's workload, or application-level sharding—each with its own consistency and complexity tradeoffs.
 
-### What Happens When a Server Is Added to the Ring?
+Before choosing it, decide what is being assigned (data partitions, cache keys, or requests), how node membership is agreed and propagated, how quickly changes take effect, how replicas are placed, and how data is physically migrated. A routing change can direct requests to a new owner before its data is ready; production systems need a safe transition plan, such as copying ranges and coordinating reads and writes during migration.
 
-If we add **Server D** at position 180 on the ring:
+## A useful mental model
 
-*   Keys between positions 150 and 180 now map to **Server D** instead of **Server C**.
-*   All other keys remain on their existing servers.
-
-Only the keys in that one arc are reassigned — approximately $K/N$ keys. Adding one server out of $N$ servers moves roughly $1/N$ of the total keys.
-
-### What Happens When a Server Is Removed?
-
-If **Server B** (position 150) crashes:
-
-*   Keys that were on Server B are now owned by the next server clockwise — **Server C** (position 250).
-*   All other keys are unaffected.
-
-Again, only $\sim K/N$ keys need to move.
-
----
-
-## 3. The Hot-Spot Problem and Virtual Nodes
-
-### The Problem
-
-With only a few physical servers on the ring, the distribution of keys is often **uneven**. If Server A is at position 50 and Server B is at position 250, Server A owns a much larger arc (from 250 to 50, wrapping around) than Server B (from 50 to 250). This creates **hot spots** — some servers handle far more data and traffic than others.
-
-```
-Real scenario with 3 servers on a 360-degree ring:
-
-Server A at 10   → Owns arc: 300 to 10  (70 degrees)
-Server B at 100  → Owns arc: 10 to 100  (90 degrees)
-Server C at 300  → Owns arc: 100 to 300 (200 degrees)  ← HOT SPOT!
-
-Server C handles 55% of all keys while A handles only 19%.
-```
-
-### The Solution: Virtual Nodes (Vnodes)
-
-Instead of placing each physical server at one position on the ring, we place it at **many positions** using different hash functions or suffixes. Each position is called a **Virtual Node (Vnode)**.
-
-```
-Physical Server A → Virtual Nodes: A-1 (at 30), A-2 (at 120), A-3 (at 210), A-4 (at 310)
-Physical Server B → Virtual Nodes: B-1 (at 70), B-2 (at 160), B-3 (at 250), B-4 (at 340)
-Physical Server C → Virtual Nodes: C-1 (at 15), C-2 (at 90),  C-3 (at 180), C-4 (at 270)
-```
-
-With 4 virtual nodes per server, there are now 12 points on the ring instead of 3. The arcs become much more evenly distributed.
-
-**Key Benefits of Virtual Nodes:**
-
-1.  **Even load distribution**: With enough virtual nodes (typically 100-256 per server in production), the variance in load across servers drops significantly.
-2.  **Heterogeneous hardware**: A more powerful server can be assigned more virtual nodes (e.g., Server A with 256 vnodes vs. Server B with 128 vnodes), so it handles proportionally more keys.
-3.  **Smoother rebalancing**: When a server is added or removed, its virtual nodes are scattered across the ring, so the redistribution of keys is spread evenly among remaining servers rather than burdening a single neighbor.
-
-> [!IMPORTANT]
-> In production systems like Apache Cassandra, each node is assigned **256 virtual nodes** by default. This provides excellent load balancing with minimal overhead.
-
----
-
-## 4. Replication with Consistent Hashing
-
-In distributed databases, data must be replicated to multiple nodes for fault tolerance. Consistent hashing provides a natural replication strategy:
-
-**Replicate to the next $N$ clockwise nodes on the ring**, where $N$ is the **Replication Factor**.
-
-<Mermaid chart='flowchart TD[nl]
-    subgraph Ring["Hash Ring with Replication Factor = 3"][nl]
-        SA["Server A"] --- SB["Server B"][nl]
-        SB --- SC["Server C"][nl]
-        SC --- SD["Server D"][nl]
-        SD --- SA[nl]
-    end[nl]
-[nl]
-    Key["Key X"] -->|Primary| SB[nl]
-    Key -->|Replica 1| SC[nl]
-    Key -->|Replica 2| SD' />
-
-For **Key X** that maps to **Server B**:
-*   **Server B** holds the primary copy.
-*   **Server C** (next clockwise) holds Replica 1.
-*   **Server D** (next clockwise after C) holds Replica 2.
-
-If Server B crashes, the system can still serve Key X from Server C or Server D.
-
-### Rack-Aware Replication
-
-A common optimization is to ensure replicas are placed on servers in **different physical racks** or **availability zones**. If all 3 replicas end up on servers in the same rack, a single power failure destroys all copies.
-
-When walking clockwise on the ring, skip virtual nodes that belong to the same physical rack until you find a node in a different rack.
-
----
-
-## 5. Consistent Hashing in Practice
-
-### Where It's Used
-
-| System | How It Uses Consistent Hashing |
-| :--- | :--- |
-| **Apache Cassandra** | Partitions data across a ring of nodes. Each node owns a range of token values. Uses virtual nodes (default: 256 per node). |
-| **Amazon DynamoDB** | Routes key-value pairs to storage nodes. Uses consistent hashing with virtual nodes for even distribution. |
-| **Memcached** | Client libraries (e.g., libmemcached) use consistent hashing to route cache keys to the correct server, minimizing cache invalidation on node changes. |
-| **CDNs (Akamai, Cloudflare)** | Routes user requests to the nearest or least-loaded edge server. Adding a new edge server only moves a fraction of the traffic. |
-| **Load Balancers (NGINX)** | The `consistent_hash` directive routes requests to upstream servers using a hash of the client IP or request URL. |
-
-### How Cassandra Uses the Hash Ring
-
-In Cassandra, every piece of data is identified by a **partition key** (e.g., `user_id`). The partition key is hashed using the Murmur3 hash function, producing a **token** (a 64-bit integer). Each node in the cluster is assigned a range of tokens (its "token range").
-
-```
-Cluster with 4 nodes, token range: -2^63 to 2^63
-
-Node A: tokens  -2^63 to -2^62    (owns 25% of the ring)
-Node B: tokens  -2^62 to 0        (owns 25% of the ring)
-Node C: tokens  0     to 2^62     (owns 25% of the ring)
-Node D: tokens  2^62  to 2^63     (owns 25% of the ring)
-
-INSERT INTO users (user_id, name) VALUES ('alice', 'Alice');
-  → hash('alice') = token 1234567890
-  → Token 1234567890 falls in Node C's range
-  → Data is written to Node C (and replicated to D and A with RF=3)
-```
-
----
-
-## 6. Implementation: A Simple Consistent Hash Ring
-
-```typescript
-import { createHash } from 'crypto';
-
-class ConsistentHashRing {
-    private ring: Map<number, string> = new Map();
-    private sortedKeys: number[] = [];
-
-    constructor(
-        private virtualNodes: number = 150 // Vnodes per server
-    ) {}
-
-    // Hash a string to a position on the ring (0 to 2^32)
-    private hash(key: string): number {
-        const digest = createHash('md5').update(key).digest();
-        return digest.readUInt32BE(0);
-    }
-
-    // Add a server to the ring
-    addServer(server: string): void {
-        for (let i = 0; i < this.virtualNodes; i++) {
-            const virtualKey = `${server}:vnode${i}`;
-            const position = this.hash(virtualKey);
-            this.ring.set(position, server);
-            this.sortedKeys.push(position);
-        }
-        this.sortedKeys.sort((a, b) => a - b);
-    }
-
-    // Remove a server from the ring
-    removeServer(server: string): void {
-        for (let i = 0; i < this.virtualNodes; i++) {
-            const virtualKey = `${server}:vnode${i}`;
-            const position = this.hash(virtualKey);
-            this.ring.delete(position);
-        }
-        this.sortedKeys = this.sortedKeys.filter(k => this.ring.has(k));
-    }
-
-    // Find which server handles a given key
-    getServer(key: string): string | undefined {
-        if (this.sortedKeys.length === 0) return undefined;
-
-        const position = this.hash(key);
-
-        // Binary search for the first server position >= key position
-        for (const serverPos of this.sortedKeys) {
-            if (serverPos >= position) {
-                return this.ring.get(serverPos);
-            }
-        }
-
-        // Wrap around: return the first server on the ring
-        return this.ring.get(this.sortedKeys[0]);
-    }
-}
-
-// Usage:
-const ring = new ConsistentHashRing(150);
-ring.addServer("cache-server-1");
-ring.addServer("cache-server-2");
-ring.addServer("cache-server-3");
-
-console.log(ring.getServer("user:alice"));   // → "cache-server-2"
-console.log(ring.getServer("user:bob"));     // → "cache-server-1"
-
-// Adding a new server only moves ~1/N of the keys
-ring.addServer("cache-server-4");
-console.log(ring.getServer("user:alice"));   // → still "cache-server-2" (likely unchanged)
-```
-
-> [!TIP]
-> In a system design interview, you don't need to implement consistent hashing from scratch. What matters is: (1) explaining why naive modulo hashing fails, (2) describing the hash ring concept, (3) mentioning virtual nodes for load balancing, and (4) knowing that it's used in Cassandra, DynamoDB, and CDN routing.
+Imagine a circular numbered track. Put several server markers on it. For any key, find its number and walk forward until you meet a marker. Add a marker and only the keys in the new marker's preceding segment change owners. In practice, many virtual markers per machine make segment sizes less dependent on a single random placement. The algorithm reduces unnecessary reassignment; it does not promise zero movement, perfectly balanced load, or a complete failure-handling strategy.

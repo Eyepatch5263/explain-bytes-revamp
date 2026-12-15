@@ -8,243 +8,131 @@ category: Building Blocks
 
 # Sequencer
 
-A **sequencer** generates **monotonically increasing numbers** — each new number is guaranteed to be greater than the previous one. Unlike Unique ID Generators (which focus on global uniqueness and may have gaps), a sequencer focuses on **strict ordering** with no gaps: 1, 2, 3, 4, 5...
+A **sequencer** assigns ordered positions to operations or events. A sequence is **monotonically increasing** when each assigned value is greater than the previous value in that sequence. The key design question is what “previous” means: one database, one log partition, or the whole system.
 
-Sequencers are essential when you need a **total order** of events — knowing not just that event A and event B happened, but that A happened *before* B.
+A sequence number is not automatically a timestamp, proof of causality, or a globally unique identifier. Different sequencers may assign the same number, and many practical sequences can contain gaps.
 
----
+## When ordering is useful
 
-## 1. Where Sequencers Are Needed
+Ordering helps when a system must replay writes consistently, let consumers resume from a known position, or choose which update comes first. Examples include a database write-ahead log (WAL), which records changes for recovery; offsets in a Kafka partition; and log indices in consensus protocols such as Raft.
 
-| Use Case | Why Ordering Matters |
-| :--- | :--- |
-| **Database replication** | Replicas must apply writes in the exact same order to maintain consistency. |
-| **Event log / WAL** | Write-Ahead Logs assign sequence numbers to every transaction so recovery can replay them in order. |
-| **Message ordering** | Kafka assigns an incrementing **offset** to each message in a partition to guarantee consumer ordering. |
-| **Distributed consensus** | Protocols like Paxos and Raft assign sequence numbers (ballot numbers, log indices) to proposals to determine precedence. |
-| **Version control** | Each edit to a collaborative document needs a version number to detect and resolve conflicts. |
-| **Ticket systems** | Issue trackers (Jira, GitHub Issues) assign sequential issue numbers: #1, #2, #3... |
+Not every workload needs one global order. If independent users or entities can be processed separately, ordering per entity or partition often provides enough consistency with more capacity.
 
----
+## Sequence numbers and unique IDs solve different problems
 
-## 2. Sequencer vs. Unique ID Generator
+A sequence number describes a position within a particular sequence. A unique ID distinguishes an object from other objects. They can overlap—a database-generated ID may be both unique and usually increasing—but neither property implies the other.
 
-These two concepts are closely related but solve different problems:
+| Need | Typical choice | Important caveat |
+| --- | --- | --- |
+| Ordered writes within one database | Database sequence or identity column | Concurrent transactions can commit in a different order from number allocation; rollbacks can leave gaps. |
+| Uniqueness across many writers | UUID or another distributed ID | IDs need not reflect commit order. |
+| Ordered log records in one stream | Single-writer log or partition offsets | Ordering is scoped to that stream or partition. |
+| Causal relationships between events | Logical clocks or version metadata | Causality is not the same as one globally agreed order. |
 
-| Feature | Sequencer | Unique ID Generator (Snowflake/UUID) |
-| :--- | :--- | :--- |
-| **Goal** | Strict total ordering (1, 2, 3, 4...) | Global uniqueness |
-| **Gaps** | No gaps allowed | Gaps are acceptable |
-| **Monotonic** | Yes (always increasing) | Roughly time-ordered (Snowflake), or random (UUID v4) |
-| **Coordination** | Requires a central authority or consensus | Can be fully decentralized |
-| **Throughput** | Limited by coordination overhead | Very high (millions/sec) |
-| **Example** | Kafka partition offset, PostgreSQL `SERIAL` | Twitter Snowflake ID, UUID v7 |
+A centralized allocator can coordinate a single order, but requests, durable state, and failover become part of the critical path. Partitioning the order or allocating ranges reduces coordination, at the cost of weaker guarantees.
 
-The fundamental trade-off: **strict ordering requires coordination**, which limits throughput. Unique IDs sacrifice strict ordering to achieve higher throughput without coordination.
+## A single database sequence
 
----
-
-## 3. Single-Node Sequencers
-
-### Database Auto-Increment
-
-The simplest sequencer is a database `SERIAL` or `AUTO_INCREMENT` column:
+A relational database can allocate values from a sequence for inserted rows:
 
 ```sql
 CREATE TABLE events (
-    sequence_number BIGSERIAL PRIMARY KEY,  -- PostgreSQL
-    event_data JSONB
+    sequence_number BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    event_data JSONB NOT NULL
 );
 
-INSERT INTO events (event_data) VALUES ('{"type": "order_created"}');
--- sequence_number = 1
-
-INSERT INTO events (event_data) VALUES ('{"type": "payment_received"}');
--- sequence_number = 2
+INSERT INTO events (event_data)
+VALUES ('{"type":"order_created"}')
+RETURNING sequence_number;
 ```
 
-The database guarantees that each `INSERT` gets the next sequential number, with no gaps under normal operation (gaps can appear if transactions are rolled back).
+The database coordinates concurrent allocations and enforces uniqueness for this column. Do not assume values are gap-free: a transaction can consume a value and later roll back, and database sequence mechanisms commonly do not reclaim allocated values. Nor does a smaller number necessarily mean its transaction committed first; allocation and commit are different events.
 
-**Pros:** Simple, reliable, transactional.
-**Cons:** Single point of failure. Throughput is limited by a single database's write capacity (~10,000-50,000 inserts/sec).
+This is a good default when one database already owns the data and an increasing identifier is useful. It can become a throughput or availability constraint if many writers synchronously depend on one database. Actual capacity depends on the database, configuration, storage, and workload—not a universal operations-per-second figure.
 
-### In-Memory Atomic Counter
+## A process-local atomic counter
 
-For higher throughput within a single process:
+Within one process, an atomic counter safely allocates distinct values among concurrent threads. “Atomic” means each increment takes effect as one indivisible operation, rather than two threads accidentally reading and overwriting the same value.
 
-```typescript
-import { Worker, isMainThread, parentPort } from 'worker_threads';
-import { Atomics, SharedArrayBuffer } from 'buffer';
-
-// Shared atomic counter accessible by all threads
-const buffer = new SharedArrayBuffer(8);
-const counter = new BigInt64Array(buffer);
-
-function nextSequence(): bigint {
-    return Atomics.add(counter, 0, 1n) + 1n;
-}
+```text
+counter starts at 0
+worker A increments → receives 1
+worker B increments → receives 2
+worker A increments → receives 3
 ```
 
-**Pros:** Extremely fast (millions/sec).
-**Cons:** Volatile — the counter resets on process restart. Only works within a single machine.
+This is useful for in-memory ordering or assigning temporary work positions. It is not a durable distributed sequencer: the value can be lost on restart, another machine has its own counter, and persisting the counter introduces recovery and coordination questions. Use a database or a durable coordination mechanism when values must survive failures or be shared across machines.
 
----
+## A centralized distributed allocator
 
-## 4. Distributed Sequencers
+A service can own a durable counter and serve requests from multiple applications. For example, Redis `INCR` atomically increments a key and returns its new value, assuming clients use the same authoritative Redis primary and failover behavior meets the application’s durability needs.
 
-When you need sequential numbers across multiple machines, coordination is required.
+<Mermaid chart="flowchart LR[nl]  A[Service A] -->|request next value| S[Sequence service][nl]  B[Service B] -->|request next value| S[nl]  S --> D[(Durable counter)]" />
 
-### Approach 1: Centralized Sequence Service
+This design is simple to understand and gives writers a shared allocation point. Its tradeoffs are network latency for each allocation, load concentrated on the allocator, and operational dependence on its availability. A replica or leader election can improve recovery, but does not by itself prove that acknowledged increments survive failover without loss or duplication. Specify the storage system’s consistency and durability guarantees, and make retries safe—for example, by using request IDs or accepting that a client may not know whether a timed-out allocation succeeded.
 
-A dedicated microservice that hands out sequence numbers. All other services call this service to get the next number.
+Do not promise “gap-free” numbering merely because increments are atomic. A client can receive a value and crash before using it; transactions may roll back; and failover can lose state depending on configuration. If legal or business rules require gapless numbering, define exactly which records count, serialize the relevant transaction, and account for cancellations and recovery. That requirement is materially harder than generating unique increasing values.
 
-<Mermaid chart='flowchart LR[nl]
-    Service1["Service A"] -->|"Get next sequence"| SeqService["Sequence Service[br](Single Leader)"][nl]
-    Service2["Service B"] -->|"Get next sequence"| SeqService[nl]
-    Service3["Service C"] -->|"Get next sequence"| SeqService[nl]
-    SeqService --> DB[("Durable Store")]' />
+## Range allocation: fewer calls, possible holes
 
-**Implementation:** The sequence service maintains an atomic counter backed by a durable store (Redis, PostgreSQL). Each call increments and returns the next value.
+A coordinator can reserve disjoint ranges for clients. If it reserves blocks of 1,000, Service A might receive 1–1,000 and Service B 1,001–2,000. Each service can then allocate locally until its range runs out.
 
-```typescript
-// Sequence service endpoint
-async function getNextSequence(sequenceName: string): Promise<number> {
-    // Redis INCR is atomic and returns the new value
-    return await redis.incr(`sequence:${sequenceName}`);
-}
+<Mermaid chart="flowchart LR[nl]  C[Coordinator] -->|1–1,000| A[Service A: local allocation][nl]  C -->|1,001–2,000| B[Service B: local allocation][nl]  A -->|request next block when exhausted| C[nl]  B -->|request next block when exhausted| C" />
+
+This amortizes coordination: clients contact the coordinator once per block rather than once per value. It works well for unique IDs or local monotonicity when gaps and cross-client allocation order do not matter.
+
+The tradeoffs are important:
+
+- A client that crashes can abandon the unused tail of its block, leaving gaps.
+- Values used by one client can interleave in real time with values from another; the numeric ranges alone do not tell you which event happened first.
+- A client must persist or safely reconstruct its current range across restarts, and must never reuse numbers that might already have escaped.
+- Larger blocks reduce coordination traffic but can increase gaps and make allocation less reflective of event time.
+
+Coordination systems such as ZooKeeper can provide primitives for allocating unique ranges, but range allocation is not a guarantee of a globally gapless sequence or real-time event ordering. Choose it when those weaker properties are acceptable, not as a universal solution for strict ordering.
+
+## ZooKeeper sequential nodes
+
+ZooKeeper supports sequential znodes: when clients create a node with the sequential flag, ZooKeeper appends a monotonically increasing suffix within the relevant parent path. For example, clients creating `/tasks/task-` may receive names such as `/tasks/task-0000000001` and `/tasks/task-0000000002`.
+
+The ordering is provided by ZooKeeper’s coordinated writes, and the returned suffix can help clients contend for leadership or order registrations. It is scoped to that parent’s sequence; it is not a general-purpose global clock. Retries after timeouts need care because the create may have succeeded even if the client never received the response. Applications commonly inspect existing nodes or use unique request tokens to resolve ambiguous outcomes.
+
+Use this primitive when ZooKeeper is already an appropriate coordination dependency and the ordering scope fits. Avoid introducing it solely to obtain ordinary database IDs: coordination adds network dependencies, session management, and operational complexity.
+
+## Logical clocks: capture causality, not a global counter
+
+A **causal order** records that one event could have influenced another. If process A sends a message and process B receives it, the send happened before the receive. Two events on disconnected processes may be concurrent: neither caused the other.
+
+### Lamport timestamps
+
+A Lamport clock is a local integer per process. A process increments it for each event, includes it with outgoing messages, and on receiving a message sets its value to `max(local, received) + 1`. This ensures that if event A causally precedes event B, then A’s timestamp is smaller than B’s. The reverse is not guaranteed: a smaller timestamp does not prove causality, and concurrent events can receive different timestamps.
+
+A deterministic tie-breaker (such as process ID) can turn timestamps into a sortable total order for display or conflict resolution. That tie-breaker does not make the order causal or establish a globally coordinated sequence.
+
+### Vector clocks
+
+A vector clock stores one counter per participant (or another tracked scope). On a local event, a process increments its own entry. It sends the vector with messages; on receipt, the recipient takes the element-wise maximum and increments its own entry.
+
+For two vectors, if every component of X is less than or equal to the corresponding component of Y, and at least one is smaller, X represents an event that causally precedes Y. If neither vector dominates the other, the events are concurrent. This can help detect conflicting updates, but vectors grow with the tracked participant set and require an application policy for resolving conflicts. They are not a drop-in substitute for a sequencer.
+
+## Kafka offsets: order within a partition
+
+Kafka assigns offsets to records in a topic partition. Consumers use offsets to track their position and resume processing. A partition’s log has an order, but an offset is a position in that log—not a globally unique event number or a promise that every integer corresponds to a record visible to every consumer. Compaction, transactional visibility, and other log behavior affect what a consumer observes.
+
+```text
+Topic partition 0:  offset 0 → record A → offset 1 → record B → offset 2 → record C
+Topic partition 1:  offset 0 → record X → offset 1 → record Y
 ```
 
-**Pros:** Simple, strongly consistent, gap-free.
-**Cons:** Single point of failure (mitigated with leader election). Network latency on every sequence request. Throughput limited by the single leader (~100,000/sec with Redis).
+The two partitions each have their own offset sequence; offset 1 in partition 0 has no ordering relationship to offset 1 in partition 1. Partitioning lets a system process independent streams concurrently. Use a stable key (such as account ID) when records for that entity must stay in one partition and preserve their order. More partitions can increase parallelism, but they do not provide one total order across the topic.
 
-### Approach 2: Block Allocation (Range-Based)
+## Choose the ordering scope first
 
-To reduce network calls, the sequence service allocates **blocks** (ranges) of sequence numbers to each client. The client uses numbers from its local block without contacting the server until the block is exhausted.
+| Requirement | Candidate | Main tradeoff to validate |
+| --- | --- | --- |
+| Increasing row identifier in one database | Database identity/sequence | Gaps are normal; allocation order is not commit order. |
+| One shared order across distributed writers | Centralized durable allocator | Coordination latency, availability, durability, and retry semantics. |
+| High-rate IDs with gaps acceptable | Range allocation | Abandoned ranges and no global event-time order. |
+| Order within independent streams | Partitioned log such as Kafka | No total order across partitions. |
+| Detect causal relationships or concurrency | Lamport or vector clocks | Does not directly allocate a single global sequence. |
 
-```
-Sequence Service hands out blocks of 1000:
-
-Service A requests a block → Gets range [1, 1000]
-Service B requests a block → Gets range [1001, 2000]
-Service C requests a block → Gets range [2001, 3000]
-
-Service A uses: 1, 2, 3, ..., 1000 (locally, no network call)
-Service A exhausts its block → Requests new block [3001, 4000]
-```
-
-<Mermaid chart='flowchart LR[nl]
-    SeqServer["Sequence Server"] -->|"Allocate [1-1000]"| A["Service A[br](Local counter: 1...1000)"][nl]
-    SeqServer -->|"Allocate [1001-2000]"| B["Service B[br](Local counter: 1001...2000)"][nl]
-    SeqServer -->|"Allocate [2001-3000]"| C["Service C[br](Local counter: 2001...3000)"]' />
-
-**Pros:**
-*   High throughput — most sequence numbers are generated locally without a network call.
-*   The central server is only contacted once per block (e.g., every 1000 sequences).
-
-**Cons:**
-*   **Gaps**: If Service A crashes after using only 500 of its 1000-number block, numbers 501-1000 are permanently lost (gap in the sequence).
-*   **Out-of-order across services**: Service A might use number 5 (from its [1-1000] block) while Service B simultaneously uses number 1500 (from its [1001-2000] block). The global order is not strictly sequential across services.
-
-> [!IMPORTANT]
-> Block allocation is the approach used by **Google's Chubby** and **Apache ZooKeeper** for generating monotonic sequence numbers at scale. It is the standard production approach when gaps are acceptable.
-
-### Approach 3: ZooKeeper Sequential Nodes
-
-Apache ZooKeeper provides built-in support for sequential numbering via **sequential znodes**:
-
-```
-// Create a sequential znode
-create -s /tasks/task_      →  /tasks/task_0000000001
-create -s /tasks/task_      →  /tasks/task_0000000002
-create -s /tasks/task_      →  /tasks/task_0000000003
-```
-
-ZooKeeper guarantees that each sequential znode gets a strictly increasing number, and this is consistent across all clients.
-
-**Used by:** Apache Kafka (for partition leadership), HBase (for region server coordination), and many distributed systems for leader election and distributed locking.
-
----
-
-## 5. Logical Clocks: Ordering Without a Central Sequencer
-
-In some systems, you don't need a global sequence number — you just need to know the **causal order** of events (did A happen before B?). Logical clocks provide this without a central coordinator.
-
-### Lamport Timestamps
-
-Each process maintains a local counter. On every event:
-1.  Increment the local counter.
-2.  When sending a message, attach the counter value.
-3.  When receiving a message, set the local counter to `max(local, received) + 1`.
-
-```
-Process A:          Process B:
-  Event 1 (t=1)
-  Send msg (t=1) ──────► Receive msg
-                          Set t = max(0, 1) + 1 = 2
-                          Event 2 (t=2)
-  Event 3 (t=2)
-                          Send msg (t=2) ──────► Receive msg
-  Set t = max(2, 2) + 1 = 3                      Set t = max(t, 2) + 1
-  Event 4 (t=3)
-```
-
-**Lamport's rule:** If $t(A) < t(B)$, then either A happened before B, or they are concurrent. Lamport timestamps establish a **partial order**.
-
-### Vector Clocks
-
-Vector clocks extend Lamport timestamps to detect **concurrent** events (events that are neither before nor after each other).
-
-Each process maintains a vector of counters — one per process:
-
-```
-Process A:  [A:1, B:0]   →  Event: A increments its own counter
-Process B:  [A:0, B:1]   →  Event: B increments its own counter
-
-Process A sends message to B:
-  Message carries: [A:1, B:0]
-  B receives and merges: [max(A:1, A:0), max(B:0, B:1)] = [A:1, B:1]
-  B increments own: [A:1, B:2]
-```
-
-If neither vector dominates the other (some elements are greater, some are smaller), the events are **concurrent**.
-
-**Used by:** Amazon DynamoDB (for conflict detection), Riak (for sibling resolution), and distributed version control systems.
-
----
-
-## 6. Kafka Partition Offsets: A Real-World Sequencer
-
-Apache Kafka's partition offset is one of the most successful real-world sequencer implementations:
-
-```
-Kafka Partition 0:
-┌──────┬──────┬──────┬──────┬──────┬──────┐
-│ Offset│  0   │  1   │  2   │  3   │  4   │
-│ Data  │ msg_a│ msg_b│ msg_c│ msg_d│ msg_e│
-└──────┴──────┴──────┴──────┴──────┴──────┘
-
-Properties:
-- Offsets are gap-free: 0, 1, 2, 3, 4, ...
-- Offsets are monotonically increasing within a partition.
-- Each partition is a single-leader sequencer (the partition leader assigns offsets).
-- Consumers track their position using the offset.
-```
-
-Kafka achieves high throughput by **partitioning** — each partition has its own independent sequencer (the partition leader). There is no global ordering across partitions, only within each partition.
-
-This is a practical application of the **trade-off**: strict global ordering limits throughput to a single leader, but per-partition ordering with $P$ partitions gives $P \times$ the throughput while maintaining order for related events (using partition keys).
-
----
-
-## 7. Choosing the Right Approach
-
-| Requirement | Approach | Throughput |
-| :--- | :--- | :--- |
-| Strict sequential, no gaps, single DB | Database `SERIAL` | ~50K/sec |
-| Strict sequential, no gaps, distributed | Centralized service (Redis `INCR`) | ~100K/sec |
-| Sequential with acceptable gaps | Block allocation (ZooKeeper) | Millions/sec |
-| Causal ordering, no central coordinator | Lamport / Vector clocks | Unlimited (local) |
-| Per-partition ordering, high throughput | Kafka offsets | Millions/sec (partitioned) |
-
-> [!TIP]
-> In system design interviews, the key insight is: **strict global ordering = centralized bottleneck**. The way to scale is to relax the requirement — either accept gaps (block allocation), or scope ordering to partitions (Kafka), or use logical clocks for causal ordering only.
+Before choosing, state the invariant precisely: unique values, increasing allocation order, commit order, causal order, or gapless numbering are different requirements. Then define the scope, expected failure behavior, retry rules, and whether throughput or availability is more important than a single shared order. In practice, narrowing ordering to a database, entity, or partition is often the design choice that makes a system scale without pretending that a global sequence is free.
